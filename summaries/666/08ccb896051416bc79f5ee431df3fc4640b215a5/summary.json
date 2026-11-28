@@ -25,7 +25,7 @@
    {
     "id": "review",
     "title": "Review so far",
-    "html": "<p>The first review requested one change: the plan sends recap diagnostics to the session's existing options view, but only managed sessions have one. The plan needs to say where an external session's diagnostics appear.</p>"
+    "html": "<p>The exact-head reviews leave one open finding: the plan sends recap diagnostics to the session’s existing options view, but only managed sessions have one. The plan needs to say where an external session’s diagnostics appear or explicitly defer them.</p><p>The latest <a href=\"https://github.com/ninjudd/projector/pull/666#pullrequestreview-6100330711\">review of this head</a> confirms that finding and opens no duplicate thread. The head is not signed off. Project validation, the local review gate, and the required CI check passed.</p>"
    }
   ]
  },
@@ -57,6 +57,15 @@
        "kind": "flag",
        "line": 53,
        "text": "§ 2.1 item 4 and § 2.2 send recap age, source, and failures to the session's existing options view. Only managed sessions have one; an external Claude or Codex row shows key hints only. Because the plan also forbids a recap header or a permanent status line, it names no place where an external row can show a diagnostic. Name one, or defer diagnostics for external sessions."
+      },
+      {
+       "kind": "verify",
+       "line": 2,
+       "text": "<code>project check</code> reports valid plans. Project discovery and <code>project show console/recaps --json</code> confirm this canonical plan is <code>ready</code> with priority <code>now</code>; the external diagnostic location remains the one open readiness finding."
+      },
+      {
+       "kind": "verify",
+       "text": "The configured review gate passed on this exact head: both plugin validations, all 270 hook tests, hook type checking, whitespace checks, and the required <code>check</code> CI job. Recap generation remains proposed, so no live provider call was run for this plan-only change."
       }
      ]
     }
