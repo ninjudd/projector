@@ -1,0 +1,76 @@
+{
+ "version": 1,
+ "name": "Console session recaps plan",
+ "project": "console/recaps",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 666,
+  "title": "Plan session recaps for the console",
+  "head": "6684e139dbd2647e3b330a1d1704ec0934749e42",
+  "headRef": "console-recaps-spec",
+  "base": "a87832cb273242d02c98cbcda5eeb7749d5377d2",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "The Projector console lists each live agent session on its home screen. Each row shows the session's title, how many pull requests it has, and a description column. Today that column shows the session's newest open inbox question or request, or a dash when it has none, so it rarely says what the session has actually been doing.",
+   "This pull request adds a plan, <code>console/recaps</code>, that fills the column with a <b>recap</b>: a short account of the session's goal, progress, and next step. The plan reads the recap Claude Code already saves in its transcript. When that recap is missing or out of date, it asks the session's own provider, Claude or Codex, for one in a separate request that cannot touch the source conversation. It caches the result on the local machine. The pull request contains only the plan, at <code>status: ready</code> and <code>priority: now</code>. No code changes yet."
+  ],
+  "cards": [
+   {
+    "id": "terms",
+    "title": "Terms",
+    "html": "<ul class=\"tight\"><li><b>Native recap</b>: the <code>system</code> / <code>away_summary</code> record Claude Code writes into its transcript.</li><li><b>Generated recap</b>: a recap Projector asks the provider for in an isolated request.</li><li><b>Source revision</b>: which backend, session, history epoch, and last completed exchange a recap describes. A result for an older revision is dropped.</li><li><b>Demand lease</b>: a 60-second claim an open console renews, so recaps are generated only while someone is looking.</li><li><b>External session</b>: a Claude or Codex terminal the user runs themselves, as opposed to a <b>managed</b> session the console launched.</li></ul>"
+   },
+   {
+    "id": "review",
+    "title": "Review so far",
+    "html": "<p>The <a href=\"https://github.com/ninjudd/projector/pull/666#pullrequestreview-6100353733\">review of this head</a> is clean. The earlier diagnostics finding is fixed and resolved: the plan defines <code>p recap</code> for home rows and external panels, with the same information available through managed chats’ existing Details action.</p><p>The head is signed off. Project validation, the local review gate, and the required CI check passed. This pull request is still a plan only; provider calls and runtime acceptance checks belong to implementation.</p>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "plan",
+   "title": "The recap plan",
+   "kicker": "What the console shows, how a recap is produced and cached, and what bounds the cost",
+   "intro": [
+    "The plan follows the repository's plan layout: the problem (§ 1), the solution (§ 2), the reasons for the design (§ 3), acceptance criteria (§ 4), cost (§ 5), and background (§ 6).",
+    "<ol><li><b>Display and refresh (§ 2.1).</b> The console's metadata reader learns to find Claude's saved recap and the last completed exchange. A recap that covers the latest exchange is shown; otherwise the console shows the newest valid recap, then a fallback excerpt of the user's request.</li><li><b>Isolated generation (§ 2.2).</b> A short worker started by the watch daemon sends at most 32 KiB of recent visible conversation to the session's provider, with tools, plugins, and hooks disabled, and never resumes the source session.</li><li><b>Cache and ownership (§ 2.3).</b> The result goes to <code>recap.json</code> in the session's watch folder, guarded by a worker generation and the source revision so a stale result cannot overwrite a newer one.</li><li><b>Limits (§ 2.4).</b> At most one attempt per session every five minutes and one per machine per minute, with a 30-minute backoff after a failure and a <code>console.recaps.generate</code> switch.</li></ol>",
+    "External sessions are native Claude or Codex terminals the user runs directly. They get a new <code>p recap</code> footer action on the home list and in a panel without an open drawer or input field. Recap details replace the existing hints in one line, with left/right paging and Escape to return. Managed sessions use their existing Details action, keeping the prompt draft."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "docs/projects/console/recaps/readme.md",
+     "collapsed": false,
+     "note": "The new plan, at <code>status: ready</code>. Read § 2 for the design and § 4 for how each behavior will be tested.",
+     "checks": [
+      {
+       "kind": "verify",
+       "text": "The plan's claims about the current code hold at this head: <code>SessionMetadata</code> reads <code>CODEX_HOME</code> and <code>CLAUDE_CONFIG_DIR</code> with incremental cursors and a 256 KiB read budget, and both backends' <code>open()</code> resume the source session when given one. Checked by reading <code>session_metadata.py</code> and <code>runtime_backends.py</code>."
+      },
+      {
+       "kind": "verify",
+       "text": "The § 2.4 limits give the § 5 ceilings: one attempt every five minutes is 12 per session per hour, and one per minute is 60 per machine per hour."
+      },
+      {
+       "kind": "verify",
+       "line": 2,
+       "text": "<code>project check</code> reports valid plans. Project discovery and <code>project show console/recaps --json</code> confirm this canonical plan is <code>ready</code> with priority <code>now</code>. The full plan review found no unanswered or undeferred blocking question."
+      },
+      {
+       "kind": "verify",
+       "text": "The configured review gate passed on this exact head: both plugin validations, all 270 hook tests, hook type checking, whitespace checks, and the required <code>check</code> CI job. Recap generation remains proposed, so no live provider call was run for this plan-only change."
+      },
+      {
+       "kind": "verify",
+       "line": 67,
+       "text": "The external-session diagnostics finding is fixed. Read § 2.1 against the current home, external-panel, and managed-chat footer paths: the plan now names the action, contents, paging, dismissal, and preserved state. The new § 4 criterion covers both external providers, missing logins or dependencies, and managed prompt drafts."
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
