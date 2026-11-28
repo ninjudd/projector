@@ -1,0 +1,86 @@
+{
+ "version": 1,
+ "name": "Console session recaps plan",
+ "project": "console/recaps",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 666,
+  "title": "Plan session recaps for the console",
+  "head": "d03f1c565a19030e16c53213ba52be98898f2e79",
+  "headRef": "console-recaps-spec",
+  "base": "a87832cb273242d02c98cbcda5eeb7749d5377d2",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "The Projector console lists each live agent session on its home screen. Each row shows the session's title, how many pull requests it has, and a description column. Today that column shows the session's newest open inbox question or request, or a dash when it has none, so it rarely says what the session has actually been doing.",
+   "This pull request adds a plan, <code>console/recaps</code>, that fills the column with a <b>recap</b>: a short account of the session's goal, progress, and next step. The plan reads the recap Claude Code already saves in its transcript. When that recap is missing or out of date, it asks the session's own provider, Claude or Codex, for one in a separate request that cannot touch the source conversation. It caches the result on the local machine. The pull request contains only the plan, at <code>status: ready</code> and <code>priority: now</code>. No code changes yet."
+  ],
+  "cards": [
+   {
+    "id": "terms",
+    "title": "Terms",
+    "html": "<ul class=\"tight\"><li><b>Native recap</b>: the <code>system</code> / <code>away_summary</code> record Claude Code writes into its transcript.</li><li><b>Generated recap</b>: a recap Projector asks the provider for in an isolated request.</li><li><b>Source revision</b>: which backend, session, history epoch, and last completed exchange a recap describes. A result for an older revision is dropped.</li><li><b>Demand lease</b>: a 60-second claim an open console renews, so recaps are generated only while someone is looking.</li><li><b>External session</b>: a Claude or Codex terminal the user runs themselves, as opposed to a <b>managed</b> session the console launched.</li></ul>"
+   },
+   {
+    "id": "review",
+    "title": "Review so far",
+    "html": "<p>The diagnostics finding is fixed and resolved. The plan defines <code>p recap</code> for external sessions and the home list, with the same information under managed chats’ existing Details action.</p><p>The <a href=\"https://github.com/ninjudd/projector/pull/666#pullrequestreview-6100367858\">review of this head</a> is clean and incremental from the <a href=\"https://github.com/ninjudd/projector/pull/666#pullrequestreview-6100353733\">full review at <code>6684e139</code></a>. This push answers the navigation suggestion: Up/Down switches the open details to the selected agent from page one, and a generic row restores hints. The head is signed off.</p>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "plan",
+   "title": "The recap plan",
+   "kicker": "What the console shows, how a recap is produced and cached, and what bounds the cost",
+   "intro": [
+    "The plan follows the repository's plan layout: the problem (§ 1), the solution (§ 2), the reasons for the design (§ 3), acceptance criteria (§ 4), cost (§ 5), and background (§ 6).",
+    "<ol><li><b>Display and refresh (§ 2.1).</b> The console's metadata reader learns to find Claude's saved recap and the last completed exchange. A recap that covers the latest exchange is shown; otherwise the console shows the newest valid recap, then a fallback excerpt of the user's request. Pressing <code>p</code> on an agent row in the home list, or in an external session's panel, shows the recap's source, age, refresh state, and any failure in the footer. Managed chats show the same details under their existing <code>p Details</code> option.</li><li><b>Isolated generation (§ 2.2).</b> A short worker started by the watch daemon sends at most 32 KiB of recent visible conversation to the session's provider, with tools, plugins, and hooks disabled, and never resumes the source session.</li><li><b>Cache and ownership (§ 2.3).</b> The result goes to <code>recap.json</code> in the session's watch folder, guarded by a worker generation and the source revision so a stale result cannot overwrite a newer one.</li><li><b>Limits (§ 2.4).</b> At most one attempt per session every five minutes and one per machine per minute, with a 30-minute backoff after a failure and a <code>console.recaps.generate</code> switch.</li></ol>",
+    "While home-list recap details are open, normal Up/Down navigation changes which agent’s details appear and starts at the first page. Moving to a generic process closes details because that row has no recap action. Opening or dismissing details preserves the body and current selection; normal navigation still changes selection."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "docs/projects/console/recaps/readme.md",
+     "collapsed": false,
+     "note": "The new plan, at <code>status: ready</code>. Read § 2 for the design and § 4 for how each behavior will be tested.",
+     "checks": [
+      {
+       "kind": "verify",
+       "text": "The plan's claims about the current code hold at this head: <code>SessionMetadata</code> reads <code>CODEX_HOME</code> and <code>CLAUDE_CONFIG_DIR</code> with incremental cursors and a 256 KiB read budget, and both backends' <code>open()</code> resume the source session when given one. Checked by reading <code>session_metadata.py</code> and <code>runtime_backends.py</code>."
+      },
+      {
+       "kind": "verify",
+       "text": "The § 2.4 limits give the § 5 ceilings: one attempt every five minutes is 12 per session per hour, and one per minute is 60 per machine per hour."
+      },
+      {
+       "kind": "verify",
+       "line": 67,
+       "text": "The new <code>p recap</code> action collides with no existing key: neither console binds <code>p</code> in the home list, and a panel with no drawer open binds only <code>left</code>, <code>esc</code>, <code>0</code>, <code>enter</code>, and <code>7</code>. While details show, the plan takes over <code>left</code> and <code>right</code>, which today return home from a panel and open a panel from the home list."
+      },
+      {
+       "kind": "verify",
+       "line": 78,
+       "text": "Managed chats already reach details this way: the up arrow in the chat field opens <code>chat-options</code>, whose <code>p Details</code> opens <code>chat-info</code>, and returning to the chat restores the kept draft."
+      },
+      {
+       "kind": "verify",
+       "line": 2,
+       "text": "<code>project show console/recaps --json</code> confirms this canonical plan is <code>ready</code> with priority <code>now</code>, and no question that blocks implementation remains open."
+      },
+      {
+       "kind": "verify",
+       "text": "The full review at <code>6684e139</code> passed both plugin validations, all 270 hook tests, hook type checking, whitespace checks, and the required <code>check</code> CI job. This incremental prose change leaves executable content and the merge base unchanged; <code>project check</code> and whitespace checks passed again at this head. No live provider call ran for this plan-only change."
+      },
+      {
+       "kind": "verify",
+       "line": 74,
+       "text": "The navigation clarification matches the current home-list selection path and the revised § 4 criterion. It explicitly switches details to the newly selected agent, resets the page, and restores hints for generic processes, so a previous session’s details cannot remain on screen by design."
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
