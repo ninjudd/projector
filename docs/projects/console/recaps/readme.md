@@ -50,8 +50,8 @@ session's panel, with their existing ordering and controls.
    description into the existing column. Append the recap's next action
    when present. Keep the title, colors, selection, row order, and inbox
    panel behavior intact. Do not add a recap header or a permanent status
-   line. The existing footer's options expose recap age, source, and any
-   refresh failure on demand.
+   line. The footer exposes recap details on demand for both managed and
+   external agent sessions, as described below.
 5. While the console lists a session, renew a 60-second demand lease at
    most once every 30 seconds. A missing or outdated recap queues the
    latest eligible completed exchange. Saved native recaps remain readable
@@ -63,6 +63,18 @@ session's panel, with their existing ordering and controls.
    cancels pending work for the older exchange. A running job checks the
    source revision again before publishing; an obsolete result is dropped.
    Closing every console lets demand expire and stops new recap jobs.
+
+Add `p recap` to the home-list footer when an agent session is selected,
+and to an external agent's panel footer when no drawer or input field is
+open. Pressing `p` replaces the footer hints with read-only recap details:
+source, age of the work covered, refresh state, and any failure and retry
+time. With no recap, show the fallback source and why generation is
+unavailable or waiting. Keep details within the existing single footer
+line; use left and right arrows to page through longer details. Escape
+restores the hints without moving the body or changing selection, drawer
+state, or scroll position. Managed chats expose the same details through
+the existing up-arrow options and `p Details`, preserving the prompt draft.
+Generic processes have no recap action and never trigger generation.
 
 The source revision identifies the backend, native session, history epoch,
 and last completed exchange. A rewind, replacement, or truncation
@@ -99,8 +111,8 @@ Use the source session's recorded model and provider when available;
 otherwise use that backend's configured default. Do not switch providers
 or fall back to separately billed API credentials. A missing dependency,
 unsupported isolation option, or unavailable login leaves the cached text
-usable. Report the reason in the session options, without opening a login
-flow, installing packages, or posting an inbox item.
+usable. Report the reason in the recap details from § 2.1, without opening
+a login flow, installing packages, or posting an inbox item.
 
 Share the Codex JSON-RPC transport and process cleanup with
 `runtime_backends.py`, but separate opening a connection from starting or
@@ -147,7 +159,7 @@ loop. Check that the native session and backend still match before reuse.
 | New `src/projector/recaps.py` and `recap_worker.py` | Own selection, cache records, demand, scheduling, leases, limits, and isolated generation. |
 | `src/projector/runtime_backends.py` | Share the native transport and cleanup without resuming the source conversation; add isolated recap requests. |
 | `src/projector/watch.py` | Coordinate recap workers without waiting for model calls in the daemon loop. |
-| `src/projector/console.py` and `agent_console.py` | Replace the home-row inbox headline with the selected recap or fallback, request refreshes outside rendering, and expose diagnostics in the existing options. |
+| `src/projector/console.py` and `agent_console.py` | Replace the home-row inbox headline with the selected recap or fallback, request refreshes outside rendering, and add the footer recap action for home rows and external panels. Share its diagnostics with managed chat details. |
 | `src/projector/config.py`, `docs/cli.md`, and `docs/agents.md` | Define the generation switch, defaults, usage cost, local storage, and fallback behavior. |
 | Console, runtime, and new recap tests | Exercise the observable cases in § 4 with temporary stores and controlled provider boundaries. |
 
@@ -176,6 +188,7 @@ summaries remain unsuitable as claims about current progress.
 | --- | --- |
 | Append an `away_summary` to a temporary Claude transcript, then append an incomplete JSON line and a newer recap. | The row shows the latest complete native recap, then updates when the partial line completes. Catches dropped native recaps, eager parsing, and metadata-only changes missed by inbox polling. |
 | Render an external Claude session, external Codex session, managed session, and generic process with open inbox items. | Recaps or defined fallbacks describe each row; inbox items remain actionable in the panel. Catches the headline masking the recap or managed rows losing metadata. |
+| Select external Claude and Codex rows with a saved recap, a failed refresh, and no recap after a missing login or dependency. Open `p recap` from the home list and each panel; page long details and press Escape. Repeat through a managed chat's up-arrow options and `p Details` with a draft prompt. | Source, age, refresh state, failure reason, and retry time appear when applicable. Footer height, body, selection, drawer state, scroll position, and prompt draft stay unchanged. Generic processes offer no recap action. Catches diagnostics being available only for managed sessions or moving the interface. |
 | Advance only tool output, then complete an exchange, rewind it, and replace the transcript. | Only a verified completed revision becomes eligible, and removed history cannot remain current. Catches mtime-based eligibility and stale cache reuse. |
 | Open two consoles, restart the daemon during a job, and leave both consoles closed beyond lease expiry. | At most one request runs, valid cache survives, and expired demand starts no work. Catches duplicate generation and jobs that outlive demand indefinitely. |
 | Complete a newer turn while an older recap request is running. | The older result cannot overwrite the current cache. Catches missing revision or worker-generation fences. |
