@@ -70,9 +70,12 @@ open. Pressing `p` replaces the footer hints with read-only recap details:
 source, age of the work covered, refresh state, and any failure and retry
 time. With no recap, show the fallback source and why generation is
 unavailable or waiting. Keep details within the existing single footer
-line; use left and right arrows to page through longer details. Escape
-restores the hints without moving the body or changing selection, drawer
-state, or scroll position. Managed chats expose the same details through
+line; use left and right arrows to page through longer details. In the
+home list, up and down arrows move selection normally and keep details
+open for the newly selected agent, starting at the first page. Selecting
+a generic process closes details and restores the hints. Escape restores
+the hints without moving the body or changing selection, drawer state,
+or scroll position. Managed chats expose the same details through
 the existing up-arrow options and `p Details`, preserving the prompt draft.
 Generic processes have no recap action and never trigger generation.
 
@@ -188,7 +191,7 @@ summaries remain unsuitable as claims about current progress.
 | --- | --- |
 | Append an `away_summary` to a temporary Claude transcript, then append an incomplete JSON line and a newer recap. | The row shows the latest complete native recap, then updates when the partial line completes. Catches dropped native recaps, eager parsing, and metadata-only changes missed by inbox polling. |
 | Render an external Claude session, external Codex session, managed session, and generic process with open inbox items. | Recaps or defined fallbacks describe each row; inbox items remain actionable in the panel. Catches the headline masking the recap or managed rows losing metadata. |
-| Select external Claude and Codex rows with a saved recap, a failed refresh, and no recap after a missing login or dependency. Open `p recap` from the home list and each panel; page long details and press Escape. Repeat through a managed chat's up-arrow options and `p Details` with a draft prompt. | Source, age, refresh state, failure reason, and retry time appear when applicable. Footer height, body, selection, drawer state, scroll position, and prompt draft stay unchanged. Generic processes offer no recap action. Catches diagnostics being available only for managed sessions or moving the interface. |
+| Select external Claude and Codex rows with a saved recap, a failed refresh, and no recap after a missing login or dependency. Open `p recap` from the home list and each panel; page long details and press Escape. While home-list details are open, move between agent rows and then to a generic process. Repeat through a managed chat's up-arrow options and `p Details` with a draft prompt. | Source, age, refresh state, failure reason, and retry time appear when applicable. Home-list navigation shows the newly selected agent's details from the first page; a generic row restores hints and offers no recap action. Opening and dismissing details preserve footer height, body, selection, drawer state, scroll position, and prompt draft. Catches stale details from a different session, diagnostics being available only for managed sessions, or moving the interface. |
 | Advance only tool output, then complete an exchange, rewind it, and replace the transcript. | Only a verified completed revision becomes eligible, and removed history cannot remain current. Catches mtime-based eligibility and stale cache reuse. |
 | Open two consoles, restart the daemon during a job, and leave both consoles closed beyond lease expiry. | At most one request runs, valid cache survives, and expired demand starts no work. Catches duplicate generation and jobs that outlive demand indefinitely. |
 | Complete a newer turn while an older recap request is running. | The older result cannot overwrite the current cache. Catches missing revision or worker-generation fences. |
