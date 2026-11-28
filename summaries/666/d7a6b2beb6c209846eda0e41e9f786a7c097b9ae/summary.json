@@ -25,7 +25,7 @@
    {
     "id": "review",
     "title": "Review so far",
-    "html": "<p>The diagnostics finding is fixed and resolved. The plan defines <code>p recap</code> for external sessions and the home list, with the same information under managed chats’ existing Details action.</p><p>The <a href=\"https://github.com/ninjudd/projector/pull/666#pullrequestreview-6100385072\">review of this head</a> is clean and incremental from the <a href=\"https://github.com/ninjudd/projector/pull/666#pullrequestreview-6100353733\">full review at <code>6684e139</code></a>. The navigation clarifications are addressed: every home-list selection change, whether from a navigation key or mouse action, switches open details to the selected agent from page one. A generic process restores hints. The head is signed off.</p>"
+    "html": "<p>The diagnostics finding is fixed and resolved. The plan defines <code>p recap</code> for external sessions and the home list, with the same information under managed chats’ existing Details action.</p><p>Two earlier pushes settled how the home list behaves while recap details are open. The push to <code>d03f1c5</code> said Up and Down keep the details open on the newly selected agent. A review then pointed out that <code>j</code>, <code>k</code>, the page keys, <code>home</code>, <code>end</code>, <code>g</code>, <code>G</code>, and a mouse click also move the selection. This head, <code>d7a6b2b</code>, answers that: every selection change keeps the details open, whatever moved it.</p><p>The <a href=\"https://github.com/ninjudd/projector/pull/666#pullrequestreview-6100384172\">review of this head</a> is clean and incremental from the <a href=\"https://github.com/ninjudd/projector/pull/666#pullrequestreview-6100372819\">full review at <code>d03f1c5</code></a>. No finding thread is open, and the head is signed off.</p>"
    }
   ]
  },
@@ -37,7 +37,7 @@
    "intro": [
     "The plan follows the repository's plan layout: the problem (§ 1), the solution (§ 2), the reasons for the design (§ 3), acceptance criteria (§ 4), cost (§ 5), and background (§ 6).",
     "<ol><li><b>Display and refresh (§ 2.1).</b> The console's metadata reader learns to find Claude's saved recap and the last completed exchange. A recap that covers the latest exchange is shown; otherwise the console shows the newest valid recap, then a fallback excerpt of the user's request. Pressing <code>p</code> on an agent row in the home list, or in an external session's panel, shows the recap's source, age, refresh state, and any failure in the footer. Managed chats show the same details under their existing <code>p Details</code> option.</li><li><b>Isolated generation (§ 2.2).</b> A short worker started by the watch daemon sends at most 32 KiB of recent visible conversation to the session's provider, with tools, plugins, and hooks disabled, and never resumes the source session.</li><li><b>Cache and ownership (§ 2.3).</b> The result goes to <code>recap.json</code> in the session's watch folder, guarded by a worker generation and the source revision so a stale result cannot overwrite a newer one.</li><li><b>Limits (§ 2.4).</b> At most one attempt per session every five minutes and one per machine per minute, with a 30-minute backoff after a failure and a <code>console.recaps.generate</code> switch.</li></ol>",
-    "While home-list recap details are open, every change of selection switches to the selected agent’s details from the first page. This includes all navigation keys and mouse selection. Moving to a generic process closes details because that row has no recap action. Opening or dismissing details preserves the body and current selection; normal navigation still changes selection."
+    "While home-list recap details are open, any change of selection, by any navigation key or the mouse, shows the newly selected agent’s details from the first page. Moving to a generic process closes details, because that row has no recap action. Opening or dismissing details leaves the body and the current selection where they were."
    ],
    "checks": [],
    "files": [
@@ -61,7 +61,7 @@
       },
       {
        "kind": "verify",
-       "line": 79,
+       "line": 78,
        "text": "Managed chats already reach details this way: the up arrow in the chat field opens <code>chat-options</code>, whose <code>p Details</code> opens <code>chat-info</code>, and returning to the chat restores the kept draft."
       },
       {
@@ -71,12 +71,12 @@
       },
       {
        "kind": "verify",
-       "text": "The full review at <code>6684e139</code> passed both plugin validations, all 270 hook tests, hook type checking, whitespace checks, and the required <code>check</code> CI job. This incremental prose change leaves executable content and the merge base unchanged; <code>project check</code> and whitespace checks passed again at this head. No live provider call ran for this plan-only change."
+       "text": "The full review at <code>6684e139</code> passed both plugin validations, all 270 hook tests, hook type checking, whitespace checks, and the required <code>check</code> CI job, and the review at <code>d03f1c5</code> passed the gate again. The two pushes since change only the plan’s text and leave the merge base where it was. No live provider call ran for this plan-only change."
       },
       {
        "kind": "verify",
        "line": 74,
-       "text": "The selection rule covers every supported keyboard and mouse path and matches the revised § 4 criterion. Checked <code>key</code>, <code>scroll</code>, <code>move</code>, <code>click</code>, and <code>settle_view</code>: the plan requires details to follow the selected agent from page one and closes them for generic processes, preventing stale details from another row by design."
+       "text": "The wording covers the paths that change the home-list selection today: <code>Console.move</code> and <code>Console.scroll</code> for the arrow, <code>j</code>/<code>k</code>, page, and <code>home</code>/<code>end</code>/<code>g</code>/<code>G</code> keys, <code>Console.click</code> and <code>Console.toggle_group</code> for the mouse, and <code>Console.settle_view</code> when a refresh replaces the selected row. Checked by reading <code>console.py</code> at this head."
       }
      ]
     }
