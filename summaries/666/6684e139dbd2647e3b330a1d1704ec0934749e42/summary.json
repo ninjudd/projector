@@ -25,7 +25,7 @@
    {
     "id": "review",
     "title": "Review so far",
-    "html": "<p>The <a href=\"https://github.com/ninjudd/projector/pull/666#pullrequestreview-6100353733\">review of this head</a> is clean. The earlier diagnostics finding is fixed and resolved: the plan defines <code>p recap</code> for home rows and external panels, with the same information available through managed chats’ existing Details action.</p><p>The head is signed off. Project validation, the local review gate, and the required CI check passed. This pull request is still a plan only; provider calls and runtime acceptance checks belong to implementation.</p>"
+    "html": "<p>The first round of reviews opened one finding: the plan sent recap diagnostics to an options view that only managed sessions have. The push to <code>6684e13</code> fixes it by adding a <code>p recap</code> footer action to the home list and to external panels, and the thread is resolved.</p><p>The <a href=\"https://github.com/ninjudd/projector/pull/666#pullrequestreview-6100354337\">review of this head</a> is clean and suggests one clarification, what the up and down arrows do while recap details show. The head is signed off, and a human approval is what remains. The local review gate and the required CI check passed.</p>"
    }
   ]
  },
@@ -36,8 +36,7 @@
    "kicker": "What the console shows, how a recap is produced and cached, and what bounds the cost",
    "intro": [
     "The plan follows the repository's plan layout: the problem (§ 1), the solution (§ 2), the reasons for the design (§ 3), acceptance criteria (§ 4), cost (§ 5), and background (§ 6).",
-    "<ol><li><b>Display and refresh (§ 2.1).</b> The console's metadata reader learns to find Claude's saved recap and the last completed exchange. A recap that covers the latest exchange is shown; otherwise the console shows the newest valid recap, then a fallback excerpt of the user's request.</li><li><b>Isolated generation (§ 2.2).</b> A short worker started by the watch daemon sends at most 32 KiB of recent visible conversation to the session's provider, with tools, plugins, and hooks disabled, and never resumes the source session.</li><li><b>Cache and ownership (§ 2.3).</b> The result goes to <code>recap.json</code> in the session's watch folder, guarded by a worker generation and the source revision so a stale result cannot overwrite a newer one.</li><li><b>Limits (§ 2.4).</b> At most one attempt per session every five minutes and one per machine per minute, with a 30-minute backoff after a failure and a <code>console.recaps.generate</code> switch.</li></ol>",
-    "External sessions are native Claude or Codex terminals the user runs directly. They get a new <code>p recap</code> footer action on the home list and in a panel without an open drawer or input field. Recap details replace the existing hints in one line, with left/right paging and Escape to return. Managed sessions use their existing Details action, keeping the prompt draft."
+    "<ol><li><b>Display and refresh (§ 2.1).</b> The console's metadata reader learns to find Claude's saved recap and the last completed exchange. A recap that covers the latest exchange is shown; otherwise the console shows the newest valid recap, then a fallback excerpt of the user's request. Pressing <code>p</code> on an agent row in the home list, or in an external session's panel, shows the recap's source, age, refresh state, and any failure in the footer. Managed chats show the same details under their existing <code>p Details</code> option.</li><li><b>Isolated generation (§ 2.2).</b> A short worker started by the watch daemon sends at most 32 KiB of recent visible conversation to the session's provider, with tools, plugins, and hooks disabled, and never resumes the source session.</li><li><b>Cache and ownership (§ 2.3).</b> The result goes to <code>recap.json</code> in the session's watch folder, guarded by a worker generation and the source revision so a stale result cannot overwrite a newer one.</li><li><b>Limits (§ 2.4).</b> At most one attempt per session every five minutes and one per machine per minute, with a 30-minute backoff after a failure and a <code>console.recaps.generate</code> switch.</li></ol>"
    ],
    "checks": [],
    "files": [
@@ -56,17 +55,22 @@
       },
       {
        "kind": "verify",
-       "line": 2,
-       "text": "<code>project check</code> reports valid plans. Project discovery and <code>project show console/recaps --json</code> confirm this canonical plan is <code>ready</code> with priority <code>now</code>. The full plan review found no unanswered or undeferred blocking question."
-      },
-      {
-       "kind": "verify",
-       "text": "The configured review gate passed on this exact head: both plugin validations, all 270 hook tests, hook type checking, whitespace checks, and the required <code>check</code> CI job. Recap generation remains proposed, so no live provider call was run for this plan-only change."
-      },
-      {
-       "kind": "verify",
        "line": 67,
-       "text": "The external-session diagnostics finding is fixed. Read § 2.1 against the current home, external-panel, and managed-chat footer paths: the plan now names the action, contents, paging, dismissal, and preserved state. The new § 4 criterion covers both external providers, missing logins or dependencies, and managed prompt drafts."
+       "text": "The new <code>p recap</code> action collides with no existing key: neither console binds <code>p</code> in the home list, and a panel with no drawer open binds only <code>left</code>, <code>esc</code>, <code>0</code>, <code>enter</code>, and <code>7</code>. While details show, the plan takes over <code>left</code> and <code>right</code>, which today return home from a panel and open a panel from the home list."
+      },
+      {
+       "kind": "verify",
+       "line": 75,
+       "text": "Managed chats already reach details this way: the up arrow in the chat field opens <code>chat-options</code>, whose <code>p Details</code> opens <code>chat-info</code>, and returning to the chat restores the kept draft."
+      },
+      {
+       "kind": "verify",
+       "line": 2,
+       "text": "<code>project show console/recaps --json</code> confirms this canonical plan is <code>ready</code> with priority <code>now</code>, and no question that blocks implementation remains open."
+      },
+      {
+       "kind": "verify",
+       "text": "The configured review gate passed on this exact head: both plugin validations, all 270 hook tests, and the whitespace check, and the required <code>check</code> CI job succeeded. Recap generation remains proposed, so no live provider call ran for this plan-only change."
       }
      ]
     }
