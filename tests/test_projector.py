@@ -1743,14 +1743,16 @@ class RequiredCheckTests(RepositoryTestCase):
 
     def test_init_replaces_the_workflow_an_earlier_release_wrote_and_keeps_one_edited_by_hand(self) -> None:
         self.workflow().parent.mkdir(parents=True)
-        self.workflow().write_text(EARLIER_CLEAN_WORKFLOW)
-        self.assertTrue(review.is_earlier_clean_workflow(EARLIER_CLEAN_WORKFLOW))
+        for release, earlier in [("0.8.14", EARLIER_CLEAN_WORKFLOW), ("0.10.20", RECHECKING_CLEAN_WORKFLOW)]:
+            with self.subTest(release):
+                self.workflow().write_text(earlier)
+                self.assertTrue(review.is_earlier_clean_workflow(earlier))
 
-        code, out, err = self.init("--require-review")
+                code, out, err = self.init("--require-review")
 
-        self.assertEqual(0, code, err)
-        self.assertEqual(review.clean_workflow_text(), self.workflow().read_text())
-        self.assertIn(f"updated {review.CLEAN_WORKFLOW_PATH}", out)
+                self.assertEqual(0, code, err)
+                self.assertEqual(review.clean_workflow_text(), self.workflow().read_text())
+                self.assertIn(f"updated {review.CLEAN_WORKFLOW_PATH}", out)
 
         edited = EARLIER_CLEAN_WORKFLOW.replace("ubuntu-latest", "ubuntu-24.04")
         self.workflow().write_text(edited)
@@ -1967,13 +1969,84 @@ jobs:
           REPO: ${{ github.repository }}
 """
 
+# The clean workflow 0.8.15 to 0.10.20 wrote, which took the label off again when a push moved the head
+# while the step gave it back, even when a review had already signed the new head off.
+RECHECKING_CLEAN_WORKFLOW = """name: Projector clean label
+
+# Written by `project init`. Removes the `clean` label when a commit is
+# pushed, because the label says that Projector's newest review of the current
+# head is clean, and a new head has no review yet. `pull_request_target` gives
+# the token write access on a pull request from a fork; the job never checks
+# out the pull request's code. The job-level `if` skips the job, so no runner
+# starts, unless the pull request carried the label at the push.
+#
+# The event records the labels as they were at the push, and the job can run
+# much later, after a slow queue or as a re-run, which replays the same event.
+# So the step reads the pull request as it is when it runs, and keeps the label
+# when the current head is already signed off: `project init` writes this
+# workflow only where the default branch requires `projector/review`, so a review
+# that signs a head off posts that status as `success` on it. A review can
+# still sign the head off between that read and the removal, so the step reads
+# the status again after it removes the label, and gives a head signed off by
+# then its label back. A push while it gives the label back starts a job whose
+# event lists no label, so the step reads the head once more and takes the
+# label off again when the head moved. The step names the label as the pull
+# request spells it, whatever its case.
+on:
+  pull_request_target:
+    types: [synchronize]
+
+permissions:
+  pull-requests: write
+  statuses: read
+
+jobs:
+  unclean:
+    if: contains(github.event.pull_request.labels.*.name, 'clean')
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          status() { gh api "repos/$REPO/commits/$1/status?per_page=100" --jq '.statuses[] | select(.context == "projector/review") | .state'; }
+          now=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha + " " + ([.labels[].name | select(ascii_downcase == "clean")] | first // "")')
+          sha=${now%% *}
+          name=${now#* }
+          if [ -z "$name" ]; then
+            echo "#$PR no longer carries clean"
+            exit 0
+          fi
+          state=$(status "$sha")
+          if [ "$state" = success ]; then
+            echo "kept $name on #$PR, because a review signed off its head ${sha:0:7}"
+            exit 0
+          fi
+          gh pr edit "$PR" --repo "$REPO" --remove-label "$name"
+          sha=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
+          state=$(status "$sha")
+          if [ "$state" = success ]; then
+            gh pr edit "$PR" --repo "$REPO" --add-label "$name"
+            now=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
+            if [ "$now" != "$sha" ]; then
+              gh pr edit "$PR" --repo "$REPO" --remove-label "$name"
+              echo "took $name off #$PR again, because ${now:0:7} was pushed while the step gave it back to ${sha:0:7}"
+              exit 0
+            fi
+            echo "gave $name back to #$PR, because a review signed off its head ${sha:0:7} while the step removed it"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+"""
+
 # A stand-in for `gh` on the clean workflow's PATH. It answers `gh api <path> --jq <program>` from the JSON
 # $ANSWERS holds for the path, through the real `jq`, as `gh` prints a `--jq` result. A path holds a list of
 # answers, one for each read in turn, and the last answers every read after it. It fails on a path it has no
-# answer for, and records every other command in $CALLS.
+# answer for, and records every command, in order, in $CALLS.
 STUB_GH = """#!/usr/bin/env python3
 import json, os, subprocess, sys
 args = sys.argv[1:]
+with open(os.environ["CALLS"], "a") as calls:
+    calls.write(json.dumps(args) + "\\n")
 if args[:1] == ["api"]:
     answers = json.loads(open(os.environ["ANSWERS"]).read())
     if args[1] not in answers:
@@ -1986,8 +2059,6 @@ if args[:1] == ["api"]:
     answer = answers[args[1]][min(at, len(answers[args[1]]) - 1)]
     sys.exit(subprocess.run(["jq", "-r", args[args.index("--jq") + 1]], input=json.dumps(answer),
                             text=True).returncode)
-with open(os.environ["CALLS"], "a") as calls:
-    calls.write(json.dumps(args) + "\\n")
 """
 
 
@@ -2003,11 +2074,12 @@ class CleanWorkflowStepTests(unittest.TestCase):
         return "\n".join(line[10:] for line in lines[start:end]) + "\n"
 
     def run_step(self, labels: list[str], *reads: list[dict], heads: tuple[str, ...] = (HEAD,),
-                 signed: tuple[str, ...] = ()) -> tuple[int, str, list[list[str]]]:
+                 statuses: dict[str, list[list[dict]]] | None = None) -> tuple[int, str, list[list[str]]]:
         """Run the step on a pull request carrying `labels`, whose head's statuses each read in turn gives as
         `reads`, the last for every read after it; with no `reads`, reading the status fails. Each read of the
-        pull request gives the next of `heads` as its head, the last for every read after it, and each head in
-        `signed` other than `HEAD` has a `success` status."""
+        pull request gives the next of `heads` as its head, the last for every read after it. Each read of a head
+        other than `HEAD` gives the next of its `statuses` the same way, and a head missing from `statuses` has
+        none. Gives the `gh` commands other than reads, and keeps every command, reads included, in `self.log`."""
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         gh = folder / "bin" / "gh"
         gh.parent.mkdir()
@@ -2019,16 +2091,18 @@ class CleanWorkflowStepTests(unittest.TestCase):
             answers[f"repos/acme/app/commits/{self.HEAD}/status?per_page=100"] = [{"statuses": r} for r in reads]
         for sha in heads:
             if sha != self.HEAD:
-                statuses = [self.status("success")] if sha in signed else []
-                answers[f"repos/acme/app/commits/{sha}/status?per_page=100"] = [{"statuses": statuses}]
+                answers[f"repos/acme/app/commits/{sha}/status?per_page=100"] = [
+                    {"statuses": s} for s in (statuses or {}).get(sha, [[]])]
         (folder / "answers.json").write_text(json.dumps(answers))
         env = {**os.environ, "PATH": f"{gh.parent}{os.pathsep}{os.environ['PATH']}", "PR": "7", "REPO": "acme/app",
                "ANSWERS": str(folder / "answers.json"), "CALLS": str(folder / "calls")}
-        # GitHub runs a step's script with `bash -e`.
-        done = subprocess.run(["bash", "-e", "-c", self.script()], env=env, capture_output=True, text=True)
+        # GitHub runs a step's script with `bash -e`. The step loops while the head moves, so a step that never
+        # stops fails the test instead of hanging it.
+        done = subprocess.run(["bash", "-e", "-c", self.script()], env=env, capture_output=True, text=True,
+                              timeout=30)
         calls = folder / "calls"
-        recorded = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
-        return done.returncode, done.stdout + done.stderr, recorded
+        self.log = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+        return done.returncode, done.stdout + done.stderr, [call for call in self.log if call[0] != "api"]
 
     def status(self, state: str, context: str = review.REVIEW_CONTEXT) -> dict:
         return {"context": context, "state": state}
@@ -2068,15 +2142,54 @@ class CleanWorkflowStepTests(unittest.TestCase):
 
         self.assertEqual((0, [self.edit("--remove-label", "Clean")]), (code, calls), out)
 
-    def test_takes_the_label_off_again_when_a_push_lands_while_the_step_gives_it_back(self) -> None:
-        # The push after the second read starts a job whose event lists no label, so that job skips.
+    # In the three tests below, a review signs the head off while the step removes the label, and a push lands
+    # while the step gives it back. That push's job skips, because its event lists no label, so this step
+    # checks the pushed head itself.
+
+    def test_takes_the_label_off_a_head_pushed_while_the_step_gives_it_back(self) -> None:
         signed, pushed = "c" * 40, "d" * 40
-        code, out, calls = self.run_step(["Clean"], [], heads=(self.HEAD, signed, pushed), signed=(signed,))
+        success = [[self.status("success")]]
+        code, out, calls = self.run_step(["Clean"], [], heads=(self.HEAD, signed, pushed), statuses={signed: success})
 
         self.assertEqual((0, [self.edit("--remove-label", "Clean"), self.edit("--add-label", "Clean"),
                               self.edit("--remove-label", "Clean")]), (code, calls), out)
-        self.assertIn(f"took Clean off #7 again, because {pushed[:7]} was pushed while the step gave it back to "
-                      f"{signed[:7]}", out)
+        self.assertIn(f"{pushed[:7]} was pushed to #7 while the step gave Clean back to {signed[:7]}, so the step "
+                      "checks the new head", out)
+        self.assertIn(f"took Clean off #7, because no review has signed off its head {pushed[:7]}", out)
+
+    def test_gives_the_label_back_to_a_signed_off_head_pushed_while_the_step_gives_it_back(self) -> None:
+        signed, pushed = "c" * 40, "d" * 40
+        success = [[self.status("success")]]
+        code, out, calls = self.run_step(["Clean"], [], heads=(self.HEAD, signed, pushed),
+                                         statuses={signed: success, pushed: success})
+
+        self.assertEqual((0, [self.edit("--remove-label", "Clean"), self.edit("--add-label", "Clean")] * 2),
+                         (code, calls), out)
+        self.assertIn(f"gave Clean back to #7, because a review signed off its head {pushed[:7]} while the step "
+                      "removed it", out)
+
+    def test_edits_nothing_after_it_reads_a_pushed_head_a_review_signs_off_later(self) -> None:
+        # The step reads the pushed head as pending, and the review then posts `success` and adds the label
+        # itself. An edit after that read could take away the label the review added.
+        signed, pushed = "c" * 40, "d" * 40
+        code, out, calls = self.run_step(["Clean"], [], heads=(self.HEAD, signed, pushed),
+                                         statuses={signed: [[self.status("success")]],
+                                                   pushed: [[self.status("pending")], [self.status("success")]]})
+
+        self.assertEqual((0, [self.edit("--remove-label", "Clean"), self.edit("--add-label", "Clean"),
+                              self.edit("--remove-label", "Clean")]), (code, calls), out)
+        self.assertEqual(["api", f"repos/acme/app/commits/{pushed}/status?per_page=100"], self.log[-1][:2], out)
+
+    def test_takes_the_label_off_again_when_a_newer_review_fails_the_head_the_step_gave_it_back_to(self) -> None:
+        # A review signs the head off while the step removes the label, and a newer review of the same head posts
+        # a failure and removes the label just before the step adds it back, so the head has not moved but no
+        # review signs it off any more.
+        code, out, calls = self.run_step(["Clean"], [], [self.status("success")], [self.status("failure")])
+
+        self.assertEqual((0, [self.edit("--remove-label", "Clean"), self.edit("--add-label", "Clean"),
+                              self.edit("--remove-label", "Clean")]), (code, calls), out)
+        self.assertIn(f"a newer review of {self.HEAD[:7]} no longer signs it off, so the step checks #7 again", out)
+        self.assertIn(f"took Clean off #7, because no review has signed off its head {self.HEAD[:7]}", out)
 
     def test_does_nothing_once_the_label_is_gone(self) -> None:
         code, out, calls = self.run_step(["bug"])

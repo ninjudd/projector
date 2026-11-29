@@ -538,14 +538,18 @@ things in order:
    pull request when it runs, not as it was at the push, and keeps the label
    when the current head already has a `success` `projector/review` status. So
    a job that runs late, or a re-run of an old job, never takes `clean` off a
-   head that a review signed off after the push. After it removes the label,
-   it reads the status once more and gives the label back when a review signed
-   the head off in the meantime. When a push moved the head while it gave the
-   label back, it takes the label off again. Commit the workflow through a
-   pull request; it runs once it reaches the default branch. `init` replaces a
-   workflow that an earlier release wrote and keeps one you edited. A kept
-   copy never takes a later release's fixes, so `init` says how to compare it
-   with Projector's current workflow, which `project review workflow` prints:
+   head that a review signed off after the push. After it removes the label, it
+   reads the status once more and gives the label back when a review signed the
+   head off in the meantime. It then reads the head and its status again,
+   because a push can move the head while it gives the label back, and a newer
+   review of the same head can withdraw the sign-off. When either changed, it
+   removes the label and checks the current head the same way, so it stops with
+   the label on a head that is still signed off, or off a head no review has
+   signed off. Commit the workflow through a pull request; it runs once it
+   reaches the default branch. `init` replaces a workflow that an earlier
+   release wrote and keeps one you edited. A kept copy never takes a later
+   release's fixes, so `init` says how to compare it with Projector's current
+   workflow, which `project review workflow` prints:
 
    ```sh
    project review workflow | diff -u .github/workflows/projector-clean.yml -
