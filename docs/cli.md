@@ -3470,7 +3470,9 @@ The session list has four aligned fields, without headings:
   first recap, it shows the latest substantive user request, the registered
   summary, or an empty description. Generic processes show their registered
   summaries. Skill loads and other host instructions are excluded from
-  request fallbacks and recaps. Questions and requests stay in the panel.
+  request fallbacks and recaps. Image attachment metadata is omitted while
+  the text around the attachment stays visible. Questions and requests stay
+  in the panel.
 - **Updated** leaves one space at the right edge and shows the age of the most recent
   Projector activity: the agent registration's update, an inbox file change,
   a pull request's GitHub update, or a repository inbox update. Polls and

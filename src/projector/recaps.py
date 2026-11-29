@@ -50,8 +50,8 @@ def output(text: str) -> dict:
         raise InvalidRecap("The recap summary is empty or exceeds 700 characters")
     if action is not None and (not isinstance(action, str) or len(action) > 200):
         raise InvalidRecap("The recap next action exceeds 200 characters")
-    summary = session_metadata.clean(summary)
-    action = session_metadata.clean(action) if action else None
+    summary = session_metadata.clean(session_metadata.without_attachments(summary))
+    action = session_metadata.clean(session_metadata.without_attachments(action)) if action else None
     if not summary:
         raise InvalidRecap("The recap summary has no visible text")
     if session_metadata.injected(summary) or (action and session_metadata.injected(action)):
@@ -100,9 +100,11 @@ def valid(cached: dict, source: session_metadata.Conversation) -> bool:
             and cached.get("backend") == source.backend and cached.get("epoch") == source.epoch
             and isinstance(cached.get("revision"), str) and cached["revision"] in source.revisions
             and isinstance(cached.get("summary"), str) and 0 < len(cached["summary"]) <= 700
+            and session_metadata.without_attachments(cached["summary"]) == cached["summary"]
             and bool(session_metadata.clean(cached["summary"]))
             and not session_metadata.injected(session_metadata.clean(cached["summary"]))
             and (action is None or isinstance(action, str) and len(action) <= 200
+                 and session_metadata.without_attachments(action) == action
                  and not session_metadata.injected(session_metadata.clean(action)))
             and number(cached.get("through_at", 0)) and number(cached.get("generated_at", 0)))
 

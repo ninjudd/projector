@@ -151,6 +151,77 @@ class RecapInstructionFiltering(RecapCase):
         self.assertEqual('<widget><name>Clock</name></widget>', self.console.sessions['s1'].description.text)
 
 
+class RecapAttachments(RecapCase):
+    image = '<image name=[Image #1] path="/attachments/example.png">image data</image>[Image #1]'
+
+    def test_image_attachments_keep_the_caption_in_requests_and_recap_history(self):
+        prompt = 'Compare this.\n' + self.image + '\nThe labels overlap.'
+        for name, backend in (('claude-image', 'claude'), ('codex-image', 'codex')):
+            with self.subTest(backend=backend):
+                path = self.transcript(name, backend)
+                if backend == 'claude':
+                    self.exchange(path, name=name, prompt=prompt)
+                else:
+                    self.append(path, {'type': 'session_meta', 'payload': {'id': name, 'source': 'cli'}},
+                                {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': 'turn'}},
+                                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [
+                                    {'type': 'input_text', 'text': 'Compare this.\n<image name=[Image #1] path="/attachments/example.png">'},
+                                    {'type': 'input_image', 'image_url': 'data:image/png;base64,aW1hZ2U='},
+                                    {'type': 'input_text', 'text': '</image>[Image #1]\nThe labels overlap.'}]}},
+                                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': [
+                                    {'type': 'output_text', 'text': 'The labels are fixed.'}]}},
+                                {'type': 'event_msg', 'payload': {'type': 'task_complete', 'turn_id': 'turn'}})
+                source = self.source(name, backend)
+                result = self.console.recaps.read(name, backend, str(self.home), self.clock.now)
+                self.assertEqual(('Compare this. The labels overlap.', 'Compare this. The labels overlap.'),
+                                 (result.text, source.history[0][0]['text']))
+                self.assertNotIn('/attachments/', recaps.prompt(source))
+                self.assertNotIn('<image', recaps.prompt(source))
+
+    def test_image_only_and_truncated_attachments_keep_the_previous_request(self):
+        for name, text in (('image-only', self.image),
+                           ('truncated-image', '<image name=[Image #1] path="/attachments/partial')):
+            with self.subTest(name=name):
+                path = self.transcript(name)
+                self.exchange(path, name=name)
+                before = self.source(name).revision
+                self.append(path, {'sessionId': name, 'uuid': 'next', 'type': 'user', 'message': {'content': text}})
+                source = self.source(name)
+                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
+                self.assertEqual(('Build a clock', before, False), (result.text, source.revision, source.idle))
+
+    def test_cached_attachment_markup_falls_back_to_the_real_request(self):
+        path = self.transcript()
+        self.exchange(path)
+        source = self.source()
+        for summary, action in ((self.image + ' Clock complete.', None),
+                                ('Clock complete.', self.image + ' Add alarms.')):
+            with self.subTest(summary=summary, action=action):
+                cached = recaps.recap(source, {'source': 'generated', 'revision': source.revision,
+                                              'summary': summary, 'next_action': action})
+                write_json(self.folder('s1') / 'recap.json', cached)
+                self.clock.now += recaps.RENEW
+                result = self.console.recaps.read('s1', 'claude', str(self.home), self.clock.now)
+                self.assertEqual('Build a clock', result.text)
+                self.assertTrue(read_json(self.folder('s1') / 'recap-request.json')['pending'])
+
+    def test_native_recaps_drop_attachment_metadata_and_keep_the_caption(self):
+        path = self.transcript()
+        self.exchange(path)
+        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary',
+                          'content': self.image + ' Clock complete.'})
+        self.console.tick()
+        self.assertEqual(('Clock complete.', 'Clock complete.'),
+                         (self.console.sessions['s1'].description.text, read_json(self.folder('s1') / 'recap.json')['summary']))
+
+    def test_generated_recaps_keep_captions_but_reject_attachment_only_summaries(self):
+        result = recaps.output(json.dumps({'summary': self.image + ' Clock complete.',
+                                          'next_action': self.image + ' Add alarms.'}))
+        self.assertEqual({'summary': 'Clock complete.', 'next_action': 'Add alarms.'}, result)
+        with self.assertRaises(recaps.InvalidRecap):
+            recaps.output(json.dumps({'summary': self.image, 'next_action': None}))
+
+
 class RecapFiles(RecapCase):
     def test_native_recaps_wait_for_complete_records_and_never_cover_later_work(self):
         path = self.transcript()

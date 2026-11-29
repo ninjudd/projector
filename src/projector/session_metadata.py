@@ -36,7 +36,14 @@ def injected(text: str) -> bool:
     return text.startswith(injections) or bool(re.match(r"<(?:skill|skills_instructions)(?:\s|>)", text))
 
 
+def without_attachments(text: str) -> str:
+    image = r"<image\s+name=\[Image #(\d+)\]\s+path="
+    text = re.sub(image + r"[^>]*>.*?</image>(?:\s*\[Image #\1\])?", " ", text, flags=re.S)
+    return re.sub(image + r".*\Z", " ", text, flags=re.S)
+
+
 def user_text(text: str) -> str:
+    text = without_attachments(text)
     if injected(text):
         return ""
     return visible(text)[:8192]
@@ -158,7 +165,7 @@ class Transcript:
                 self.finish(marker, record.get("timestamp"))
             elif kind == "system" and record.get("subtype") == "away_summary":
                 content = record.get("content")
-                content = clean(content) if isinstance(content, str) else ""
+                content = clean(without_attachments(content)) if isinstance(content, str) else ""
                 if content and not injected(content) and self.value.revision:
                     self.value.native = {"source": "claude-native", "revision": self.value.revision,
                         "through_at": self.value.through_at, "generated_at": watch.seconds_of(record.get("timestamp")) or 0,
