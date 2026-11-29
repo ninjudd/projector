@@ -1,0 +1,103 @@
+{
+ "version": 1,
+ "name": "Recap instruction filtering",
+ "project": "console/recaps",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 669,
+  "title": "Exclude skill instructions from session recaps",
+  "head": "857d1f716ee7c7cf43d9ebd56dbd51cb0f87f9fa",
+  "headRef": "console-recap-markup",
+  "base": "ea5923424ecc06411f1da91327308e252cd46de7",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "The Projector console describes each agent session in one line. That line is a <b>recap</b>, a short summary of the conversation that Claude Code saved or that Projector generated. Before the first recap exists, it is the session's latest user request. Projector builds both from the session's transcript, the file of records that Claude Code or Codex writes as the conversation goes.",
+   "Hosts write more than the person's words into the transcript as user records. When a skill loads, its full instructions arrive as a user record wrapped in <code>&lt;skill&gt;</code> or <code>&lt;skills_instructions&gt;</code> XML. Projector already skipped a list of known injections, such as watch events and system reminders, but not these tags, so a session's description could turn into the XML of the last skill it loaded.",
+   "This pull request adds the two tags to the injection test and applies that test in every place a description can come from: the request fallback, the history sent to recap generation, Claude's saved native recaps, generated recap output, and recaps already cached on disk."
+  ],
+  "cards": [
+   {
+    "id": "terms",
+    "title": "Terms",
+    "html": "<ul class=\"tight\"><li><b>Injected record</b>: a user-role transcript record that the host or Projector wrote, not the person.</li><li><b>Native recap</b>: a summary Claude Code saved in its transcript as an <code>away_summary</code> record.</li><li><b>Generated recap</b>: a summary Projector asks the session's model for, cached in <code>recap.json</code>.</li><li><b>Idle</b>: the transcript shows no turn in progress; recap generation waits for it.</li></ul>"
+   },
+   {
+    "id": "review",
+    "title": "Review state",
+    "html": "<ul class=\"tight\"><li>One open P2 finding: in Claude transcripts, an injected prompt no longer marks the session as working.</li><li>160 focused Python tests, 270 hook tests, plugin validation, and CI <code>check</code> pass.</li></ul>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "filter",
+   "title": "Recognize and skip host instructions",
+   "kicker": "One test for injected text, applied as transcripts are read",
+   "intro": [
+    "<code>injected</code> is the one test for host-written text. It keeps the earlier list of prefixes and adds a regular expression for a leading <code>&lt;skill</code> or <code>&lt;skills_instructions</code> tag, followed by whitespace or <code>&gt;</code>. Other XML that a person types, such as <code>&lt;widget&gt;</code>, still counts as a request.",
+    "The Claude reader now returns early for an injected or <code>isMeta</code> user record, so it can neither start a turn nor trigger the branch check that rewinds history when a record's parent is not the last message. Native recaps whose text is instructions are skipped, so the previous native recap stays."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "src/projector/session_metadata.py",
+     "note": "Splits <code>injected</code> out of <code>user_text</code> and uses it in <code>Transcript.consume</code>.",
+     "checks": [
+      {
+       "kind": "flag",
+       "line": 143,
+       "text": "Open review finding (P2): the early <code>return</code> skips <code>Transcript.start</code>, which set <code>idle = False</code> for an injected prompt at the base. A Claude session handling a watch event, an <code>ANSWER</code>, or a slash command now reads as idle until the turn ends, so the console stops showing it as working and a queued recap can be generated mid-turn. The Codex path still marks it working."
+      },
+      {
+       "kind": "verify",
+       "line": 37,
+       "text": "The regex matches only a leading <code>&lt;skill</code> or <code>&lt;skills_instructions</code> tag; <code>test_actual_user_markup_remains_visible_in_the_request_fallback</code> keeps <code>&lt;widget&gt;</code> visible, and it passes."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "recaps",
+   "title": "Reject recaps that hold instructions",
+   "kicker": "Generated output and cached files are checked too",
+   "intro": [
+    "A recap generated before this change, or one a model wrote while echoing a skill, can already hold instructions. <code>output</code> now cleans the summary and the next action before it checks them, and raises <code>InvalidRecap</code> when either is injected. <code>valid</code> applies the same test to a cached <code>recap.json</code>, so the console falls back to the real request and queues a new recap."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "src/projector/recaps.py",
+     "note": "Adds the injection check to <code>output</code> and <code>valid</code>.",
+     "checks": [
+      {
+       "kind": "context",
+       "text": "<code>valid</code> also decides <code>preferred</code>, so an injected cached recap now loses to a native one, and <code>recap_worker</code> regenerates instead of reusing it."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tests-docs",
+   "title": "Tests and documentation",
+   "kicker": "Synthetic transcripts for each path, and one sentence in the CLI guide",
+   "intro": [
+    "<code>RecapInstructionFiltering</code> builds Claude and Codex transcripts and saved recap files in temporary state. Each test fails if its filter is removed: a skill record replacing a request, a skill record rewinding history, an instruction-only native or cached recap winning, and generated output passing with instructions in either field."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "tests/test_recaps.py",
+     "note": "Six new tests in <code>RecapInstructionFiltering</code>."
+    },
+    {
+     "path": "docs/cli.md",
+     "note": "The session list's description field now says skill loads are excluded."
+    }
+   ]
+  }
+ ]
+}
