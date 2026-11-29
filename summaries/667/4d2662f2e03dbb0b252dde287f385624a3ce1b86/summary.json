@@ -1,0 +1,252 @@
+{
+ "version": 1,
+ "name": "Console session recaps",
+ "project": "console/recaps",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 667,
+  "title": "Show session recaps in the console",
+  "head": "4d2662f2e03dbb0b252dde287f385624a3ce1b86",
+  "headRef": "console-session-recaps",
+  "base": "b4930c9a3d75b11afa2c94f6bf8d27e988bfff79",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "The Projector console (<code>project console</code>) lists every live agent session on the machine, one row per session. Until now each row's description column showed the session's newest open inbox question or request, or a dash. That told you what an agent was waiting on, not what it was doing.",
+   "This pull request replaces that column with a <b>recap</b>: a short description of the session's goal, progress, and remaining work. The console takes the recap from the first of these sources that has one:",
+   "<ol><li><b>A saved native recap.</b> Claude Code writes an <code>away_summary</code> record into its transcript. The console uses it when it covers the latest completed exchange.</li><li><b>A locally generated recap.</b> The watch daemon asks the session's own provider, Claude or Codex, to summarize the last few exchanges in a temporary request that cannot run tools or resume the conversation. The result is cached as <code>recap.json</code> in the session's watch folder.</li><li><b>A fallback.</b> The latest substantive user request, then the session's registered summary. Generic processes, which are not Claude or Codex, always show their registered summary.</li></ol>",
+   "Inbox questions and requests stay in the session's panel. A new <code>p</code> key shows the recap's source, age, refresh state, and any error in the footer, paged with Left and Right. Generation can be turned off with <code>console.recaps.generate = false</code>. The pull request also marks the <code>console/recaps</code> plan completed."
+  ],
+  "cards": [
+   {
+    "id": "terms",
+    "title": "Terms",
+    "html": "<ul class=\"tight\"><li><b>Revision</b>: a hash that names the conversation as of its latest completed exchange. A recap is <em>fresh</em> when its revision is the current one.</li><li><b>Epoch</b>: names one history of a session. A rewritten transcript, a rollback, or a new managed worker generation starts a new epoch, and no recap from an older epoch is reused.</li><li><b>Demand</b>: <code>recap-request.json</code>, which an open console renews every 30 seconds. With no console open, nothing generates.</li><li><b>Attempt</b>: <code>recap-attempt.json</code>, the daemon's lease on one generation, with its retry time and error.</li><li><b>Managed session</b>: an agent the console itself launched, whose history lives in <code>runtime.sqlite</code> rather than a native transcript.</li></ul>"
+   },
+   {
+    "id": "limits",
+    "title": "Limits on generation",
+    "html": "<ul class=\"tight\"><li>One job at a time per machine, at most one start per minute.</li><li>At most one start per session every five minutes.</li><li>40 seconds per request, then at most 5 seconds of cleanup before the worker's process group is killed.</li><li>A failed revision waits 30 minutes, or until the provider's reported usage reset.</li><li>The prompt holds at most eight exchanges and 32 KiB, with likely secrets redacted.</li></ul>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "reading",
+   "title": "Reading conversation history",
+   "kicker": "How the console learns what a session has done, without blocking the screen",
+   "intro": [
+    "A recap needs the session's recent exchanges, a user prompt and the agent's reply. <code>session_metadata.py</code> already read Claude transcripts incrementally to find titles and working directories. It now also feeds every record to a <code>Transcript</code> parser, which keeps at most eight exchanges, the latest request, a revision for each completed exchange, and whether the agent is idle.",
+    "Codex sessions are read from the transcript path their hooks registered, and managed sessions from their <code>runtime.sqlite</code>, taking only completed commands and a bounded slice of their text events. The Codex hook now records whether a turn is in progress, because the hook can fire before the transcript record reaches disk."
+   ],
+   "checks": [
+    {
+     "kind": "context",
+     "text": "A conversation is <code>ready</code> only once its file has been read to the end with no partial record left. Generation and cache writes both wait for <code>ready</code>, so a console that has read only part of a long transcript cannot replace a newer recap."
+    }
+   ],
+   "files": [
+    {
+     "path": "src/projector/session_metadata.py",
+     "note": "Adds the <code>Transcript</code> parser for Claude and Codex records, the managed-session reader, and a buffered <code>MetadataFile.read</code> that carries a partial line between reads.",
+     "checks": [
+      {
+       "kind": "context",
+       "line": 227,
+       "text": "Before it reads on, the reader checks that the last 64 bytes it read are still in place. A file rewritten at the same or a larger size is then read again from the start, instead of being parsed from the middle."
+      },
+      {
+       "kind": "context",
+       "line": 252,
+       "text": "A single record larger than 8 MiB is dropped and the reader skips to the next newline, so a huge tool result cannot hold the buffer indefinitely."
+      },
+      {
+       "kind": "verify",
+       "line": 82,
+       "text": "Replayed a real Claude Code transcript through the parser: tool results and injected command prompts set no request and add no revision, and parents that point at attachment records cause no branch rewind."
+      }
+     ]
+    },
+    {
+     "path": "src/projector/codex_watch.py",
+     "note": "Writes <code>recap-activity.json</code> on <code>UserPromptSubmit</code> and <code>Stop</code>, so a Codex session counts as working before its transcript catches up."
+    },
+    {
+     "path": "src/projector/runtime_worker.py",
+     "note": "Records the managed session's model and provider in <code>runtime.json</code>, so a generated recap uses the same model."
+    }
+   ]
+  },
+  {
+   "id": "scheduling",
+   "title": "Choosing what to show and scheduling generation",
+   "kicker": "The cache, the demand file, and the daemon's one-at-a-time worker",
+   "intro": [
+    "<code>recaps.py</code> holds the decisions. <code>Recaps.read</code> runs in the console for each session on each refresh: it picks the native recap, the cached recap, or a fallback, and it renews the session's demand file, marking it <code>pending</code> when the recap is stale and the agent is idle.",
+    "<code>recaps.coordinate</code> runs in the watch daemon's loop. It picks the pending session that has waited longest, writes an attempt lease, and starts <code>recap_worker.py</code> in a new process group. The worker re-reads the history, generates, and publishes only if the demand, the revision, and its own lease still hold when it holds the session's lock."
+   ],
+   "checks": [
+    {
+     "kind": "context",
+     "text": "Every file this group writes lives in the session's local watch folder. Nothing goes to the relay, Git, or the site."
+    }
+   ],
+   "files": [
+    {
+     "path": "src/projector/recaps.py",
+     "note": "The recap record, its validation, the prompt, the console's reader, and the daemon's scheduler.",
+     "checks": [
+      {
+       "kind": "context",
+       "line": 175,
+       "text": "A refresh is queued only when generation is enabled for the session's working directory, the recap is stale, and the history is fully read and idle."
+      },
+      {
+       "kind": "verify",
+       "line": 217,
+       "text": "Lock order checked: <code>coordinate</code> takes the machine lock and then a session lock, and no other path takes them in the reverse order."
+      },
+      {
+       "kind": "context",
+       "line": 203,
+       "text": "<code>finish</code> changes an attempt only when its generation matches, so a late worker cannot clear a newer attempt's lease."
+      }
+     ]
+    },
+    {
+     "path": "src/projector/recap_worker.py",
+     "note": "The detached worker: waits for history to load, generates, and publishes under the session lock.",
+     "checks": [
+      {
+       "kind": "context",
+       "line": 104,
+       "text": "The SDK's cleanup can ignore cancellation, so a timer kills the worker's own process group at 45 seconds."
+      },
+      {
+       "kind": "context",
+       "line": 73,
+       "text": "The final check runs under the session lock, after generation, so a recap is never written for a conversation that moved on while the provider answered."
+      }
+     ]
+    },
+    {
+     "path": "src/projector/watch.py",
+     "note": "Calls <code>recaps.coordinate</code> on each daemon pass and raises <code>runtime_protocol</code> to 2, so an older daemon is replaced."
+    },
+    {
+     "path": "src/projector/cli.py",
+     "note": "Asks for <code>runtime_protocol=2</code> when the console ensures the daemon."
+    },
+    {
+     "path": "src/projector/config.py",
+     "note": "Registers the boolean <code>console.recaps.generate</code> setting."
+    }
+   ]
+  },
+  {
+   "id": "providers",
+   "title": "Isolated provider requests",
+   "kicker": "How a recap is generated without touching the source conversation",
+   "intro": [
+    "<code>runtime_backends.py</code> gains one function per provider. Each sends the bounded prompt as a fresh request through the user's native sign-in, asks for JSON matching a schema, and refuses any tool use.",
+    "For Codex, the request runs on an ephemeral thread with features, MCP servers, skills, and project instructions turned off. It stops unless Codex confirms a read-only sandbox. For Claude, the SDK runs with no tools, MCP servers, plugins, or setting sources, and without session persistence. Both read usage-limit events, so a request that hit a limit waits until the provider's reported reset."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "src/projector/runtime_backends.py",
+     "note": "Adds <code>recap_codex</code> and <code>recap_claude</code>, and splits Codex's <code>connect</code> out of <code>open</code> so a recap can connect without starting a turn.",
+     "checks": [
+      {
+       "kind": "context",
+       "line": 367,
+       "text": "The Codex request stops before its turn unless the thread reports a read-only sandbox."
+      },
+      {
+       "kind": "context",
+       "line": 414,
+       "text": "<code>setting_sources=[]</code> keeps the user's and project's hooks, instructions, and settings out of the Claude request."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "console",
+   "title": "The console screen",
+   "kicker": "The recap column and the p details footer",
+   "intro": [
+    "The home row now shows <code>session.description.text</code> where it showed the inbox headline. Pressing <code>p</code> on an agent row, or in an external agent's panel with no drawer open, swaps the footer for the recap details. Left and Right page them, and Escape restores the hints. In a managed chat, the existing Details view (Up, then <code>p</code>) shows the same details after the backend line."
+   ],
+   "checks": [
+    {
+     "kind": "verify",
+     "text": "Checked that <code>p</code> only toggles the recap when no field and no drawer is open, so the managed chat's <code>p Details</code> option and the drawer's <code>p Open in Projector</code> still work."
+    }
+   ],
+   "files": [
+    {
+     "path": "src/projector/console.py",
+     "note": "Reads recaps on each refresh, outside the screen lock, and adds the <code>p</code> footer.",
+     "checks": [
+      {
+       "kind": "context",
+       "line": 1290,
+       "text": "The row's description is now the recap or its fallback. Inbox items appear only in the panel."
+      }
+     ]
+    },
+    {
+     "path": "src/projector/agent_console.py",
+     "note": "Shows the recap details in managed chats' Details view, and lets a click on the home list select a row while the details are open."
+    }
+   ]
+  },
+  {
+   "id": "tests",
+   "title": "Tests and probes",
+   "kicker": "Behavior tests, a live probe, and a performance probe",
+   "intro": [
+    "<code>tests/test_recaps.py</code> covers partial records, cold consoles, rollbacks, managed histories, scheduling, backoff, isolation failures, and the footer. The two probes are run by hand: <code>recap_smoke.py</code> generates one real recap against disposable state and checks that no native session was saved, and <code>recap_performance.py</code> checks read budgets and input latency with ten sessions."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "tests/test_recaps.py"
+    },
+    {
+     "path": "tests/recap_smoke.py"
+    },
+    {
+     "path": "tests/recap_performance.py"
+    },
+    {
+     "path": "tests/test_console.py",
+     "note": "The old headline test becomes one that checks the row shows the registered summary while inbox items stay in the panel."
+    }
+   ]
+  },
+  {
+   "id": "docs",
+   "title": "Documentation and plan",
+   "kicker": "User docs for recaps and the completed plan",
+   "intro": [
+    "<code>docs/agents.md</code> and <code>docs/cli.md</code> describe the recap column, the <code>p</code> footer, the limits, and the setting. The plan moves to <code>completed</code>, and its new § 7 Outcome records what shipped and how it was validated."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "docs/agents.md"
+    },
+    {
+     "path": "docs/cli.md"
+    },
+    {
+     "path": "docs/projects/console/recaps/readme.md",
+     "note": "§ 7 Outcome is new, and § 5's recap record gains <code>session</code>, <code>backend</code>, and <code>epoch</code>."
+    }
+   ]
+  }
+ ]
+}
