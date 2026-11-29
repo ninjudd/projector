@@ -2180,6 +2180,17 @@ class CleanWorkflowStepTests(unittest.TestCase):
                               self.edit("--remove-label", "Clean")]), (code, calls), out)
         self.assertEqual(["api", f"repos/acme/app/commits/{pushed}/status?per_page=100"], self.log[-1][:2], out)
 
+    def test_takes_the_label_off_again_when_a_newer_review_fails_the_head_the_step_gave_it_back_to(self) -> None:
+        # A review signs the head off while the step removes the label, and a newer review of the same head posts
+        # a failure and removes the label just before the step adds it back, so the head has not moved but no
+        # review signs it off any more.
+        code, out, calls = self.run_step(["Clean"], [], [self.status("success")], [self.status("failure")])
+
+        self.assertEqual((0, [self.edit("--remove-label", "Clean"), self.edit("--add-label", "Clean"),
+                              self.edit("--remove-label", "Clean")]), (code, calls), out)
+        self.assertIn(f"a newer review of {self.HEAD[:7]} no longer signs it off, so the step checks #7 again", out)
+        self.assertIn(f"took Clean off #7, because no review has signed off its head {self.HEAD[:7]}", out)
+
     def test_does_nothing_once_the_label_is_gone(self) -> None:
         code, out, calls = self.run_step(["bug"])
 
