@@ -262,18 +262,22 @@ way, and post the request only once the build has succeeded:
 
 1. Push the branch, so the person's own run of `project ios build` fetches
    the commit you built.
-2. Run `project ios build <number> --no-install`, in the background when
-   the host allows it. When it refuses the pull request as untrusted, never
-   pass `--allow-untrusted` yourself: tell the person why it refused, and
-   build it only once they have read the head's build scripts and said to.
-3. Run `project ios devices --json`. When a device in it is `installable`,
-   give the request the start action `Install #<number>'s build of <app> on
-   your <device> and open it`, naming that device. On `STARTED`, run
+2. Run `project ios devices --json`.
+3. Run `project ios build <number> --no-install`, in the background when
+   the host allows it. When a device in the list is `installable`, add
+   `--device <udid>` with its UDID: a build for the device lets Xcode add it
+   to the app's provisioning profile, which the install needs. When the
+   build refuses the pull request as untrusted, never pass
+   `--allow-untrusted` yourself: tell the person why it refused, and build
+   it only once they have read the head's build scripts and said to.
+4. When a device is `installable`, give the request the start action
+   `Install #<number>'s build of <app> on your <device> and open it`,
+   naming the device you built for. On `STARTED`, run
    `project ios install <number> --device <udid>` with its UDID, so the
    install reaches the device the start action names even when another one
    is connected by then. Then mark the request `ready`, or `block` it with
    the reason the error gives, such as a locked phone.
-4. In the request's steps, always give the command
+5. In the request's steps, always give the command
    `project ios build <number>`, to run in any checkout of the repository on
    the Mac the device is plugged into. When no device is `installable`, you
    cannot reach one from here, for example because you run on another

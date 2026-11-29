@@ -7,6 +7,7 @@ import collections
 import glob
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -449,14 +450,16 @@ def copy_app(source: Path, destination: Path) -> None:
         shutil.copytree(source, destination, symlinks=True)
 
 
-def keep(state: State, app: str, scheme: str, target: Target, sha: str, product: Product, mac: bool) -> Kept:
+def keep(state: State, app: str, scheme: str, target: Target, sha: str, product: Product, mac: bool,
+         device: Optional[Device]) -> Kept:
     folder = state.builds / quote(app, safe=" ") / target.key
     if folder.exists():
         shutil.rmtree(folder)
     folder.mkdir(parents=True)
     copy_app(product.path, folder / product.name)
     record = {"app": app, "scheme": scheme, "target": target.text, "branch": target.branch, "sha": sha,
-              "destination": "mac" if mac else "device", "product": product.name, "bundle_id": product.bundle_id,
+              "destination": "mac" if mac else "device", "device": device.udid if device else None,
+              "product": product.name, "bundle_id": product.bundle_id,
               "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     (folder / RECORD).write_text(json.dumps(record, indent=2) + "\n")
     return Kept(folder, record)
@@ -502,9 +505,35 @@ def kept_app(state: State, app: Optional[str]) -> Kept:
 
 # Install and open
 
+def provisioned(app: Path) -> Optional[list[str]]:
+    """The UDIDs the app's provisioning profile lets it run on, or None when it has no profile or its profile
+    lets it run on every device."""
+    profile = app / "embedded.mobileprovision"
+    if not profile.is_file():
+        return None
+    entries = plistlib.loads(tool(["security", "cms", "-D", "-i", str(profile)]).encode())
+    return None if entries.get("ProvisionsAllDevices") else entries.get("ProvisionedDevices") or []
+
+
+def left_out(device: Device, kept: Kept) -> str:
+    if kept.record.get("device") == device.udid:
+        return (f"{kept.described} was built for {device.name}, but its provisioning profile still leaves the "
+                f"device out, so the install would fail. Run the app on it once from Xcode, which registers the "
+                f"device with the signing team, then build again")
+    return (f"{kept.described} was signed with a provisioning profile that leaves out {device.name}, so the "
+            f"install would fail. Run `project ios build {kept.record['target']} --device {device.udid}`: a build "
+            f"for the device has Xcode add it to the profile")
+
+
 def install_on(device: Device, kept: Kept) -> None:
     """Install the kept build and open it. A locked device takes the install but refuses the launch, as it
-    often is by the time a build ends, so the launch waits for the unlock."""
+    often is by the time a build ends, so the launch waits for the unlock.
+
+    A build that no device was chosen for keeps whatever profile Xcode had, which may predate the device, and
+    `devicectl` then fails with only `ApplicationVerificationFailed`, so the profile is checked first."""
+    devices = provisioned(kept.app_path)
+    if devices is not None and device.udid not in devices:
+        raise IosError(left_out(device, kept))
     tool(["xcrun", "devicectl", "device", "install", "app", "--quiet", "--device", device.udid,
           str(kept.app_path)])
     print(f"Installed {kept.described} on {device.name}.", flush=True)
@@ -781,20 +810,22 @@ def build(checkout: Path, text: str, *, app: Optional[str], project_setting: Opt
     require_tools()
     repo = review.origin_repo(checkout)
     state = state_for(repo)
-    device = target_device(mac, wanted, kind) if install else None
+    device = target_device(mac, wanted, kind) if install or wanted or kind else None
     with locked(state, f"build {text}"):
         target = resolve_target(repo, text, allow_untrusted)
         sha = place_worktree(checkout, state, target)
         project = find_project(state.worktree, project_setting)
         name = app or project.stem
         scheme = choose_scheme(project, name)
-        destination = MAC_DESTINATION if mac else DEVICE_DESTINATION
+        # Building for the device, rather than any device, lets automatic signing add it to the profile.
+        destination = MAC_DESTINATION if mac else f"id={device.udid}" if device else DEVICE_DESTINATION
         product = read_product(project, scheme, destination, state.derived)
         commit = review.git("-C", str(state.worktree), "log", "-1", "--format=%h %s")
-        print(f"Building {scheme}{' for this Mac' if mac else ''} from {target.branch} at {commit}", flush=True)
+        built_for = " for this Mac" if mac else f" for {device.name}" if device else ""
+        print(f"Building {scheme}{built_for} from {target.branch} at {commit}", flush=True)
         run_build(["xcodebuild", "build", *project_args(project), "-scheme", scheme, "-destination", destination,
                    "-derivedDataPath", str(state.derived), "-allowProvisioningUpdates"], state.log, verbose)
-        kept = keep(state, name, scheme, target, sha, product, mac)
+        kept = keep(state, name, scheme, target, sha, product, mac, device)
         if not install:
             return
         if device is None:
