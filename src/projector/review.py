@@ -1148,8 +1148,11 @@ def create_ruleset(repo: str) -> None:
 
 # The SHA-256 digests of the clean workflows earlier releases wrote, which `init` replaces with the current one
 # as its own rather than keeping them as a repository's edit. 0.8.14's removed the label without reading the pull
-# request, so a queued or re-run job could take it off a head a review had signed off since the push.
-EARLIER_CLEAN_WORKFLOWS = frozenset({"0da9345e4571de4cf28e74fe3de88c0b68866b94694b87404e186dfe2e92d113"})
+# request, so a queued or re-run job could take it off a head a review had signed off since the push. 0.8.15's to
+# 0.10.20's took the label off again when a push moved the head while the step gave it back, even when a review
+# had already signed the new head off.
+EARLIER_CLEAN_WORKFLOWS = frozenset({"0da9345e4571de4cf28e74fe3de88c0b68866b94694b87404e186dfe2e92d113",
+                                     "7d37c0568621f014e6cb6bfa18e6bb68ecff5bab3be1d11d8e703a18e091cd0b"})
 
 
 def clean_workflow_text() -> str:

@@ -16,9 +16,9 @@ name: Projector clean label
 # still sign the head off between that read and the removal, so the step reads
 # the status again after it removes the label, and gives a head signed off by
 # then its label back. A push while it gives the label back starts a job whose
-# event lists no label, so the step reads the head once more and takes the
-# label off again when the head moved. The step names the label as the pull
-# request spells it, whatever its case.
+# event lists no label, so the step reads the head once more, and when the head
+# moved, takes the label off again unless the new head is signed off too. The
+# step names the label as the pull request spells it, whatever its case.
 on:
   pull_request_target:
     types: [synchronize]
@@ -53,6 +53,10 @@ jobs:
             gh pr edit "$PR" --repo "$REPO" --add-label "$name"
             now=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
             if [ "$now" != "$sha" ]; then
+              if [ "$(status "$now")" = success ]; then
+                echo "kept $name on #$PR, because a review signed off ${now:0:7}, which was pushed while the step gave it back to ${sha:0:7}"
+                exit 0
+              fi
               gh pr edit "$PR" --repo "$REPO" --remove-label "$name"
               echo "took $name off #$PR again, because ${now:0:7} was pushed while the step gave it back to ${sha:0:7}"
               exit 0
