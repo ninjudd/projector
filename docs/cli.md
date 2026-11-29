@@ -5493,7 +5493,8 @@ command-line tools on macOS, and exits 69 without them.
 ```sh
 project ios build 12                  # pull request 12, installed and opened on the connected device
 project ios build feature/login       # a branch
-project ios build 12 --no-install     # build only
+project ios build 12 --no-install     # build only, for any device
+project ios build 12 --no-install --iphone  # build only, for the connected iPhone
 project ios install 12                # put pull request 12's kept build on the device again
 project ios devices                   # paired devices, and which can take an install
 project ios crashes                   # the app's newest crash reports, copied and summarized
@@ -5526,7 +5527,17 @@ Each of `build`, `install`, `crashes`, and `logs` takes these options:
 Without a device option, the commands use the one device that is connected,
 and refuse none or several with the list of paired devices. `build` checks
 the device before it builds, and waits up to five minutes for you to unlock
-a locked device before it opens the app. When `devicectl` times out waiting
+a locked device before it opens the app.
+
+`build` builds for the device it installs on, or the one a device option
+names with `--no-install`, so Xcode's automatic signing adds a device that
+the app's provisioning profile lacks, such as one added to the team after
+the profile was made. With `--no-install` and no device option, it builds
+for any device, which signs with the profile Xcode already has. Before
+`build` or `install` puts an app on a device, it checks that the app's
+profile includes the device. When it does not, the command refuses the
+install, because `devicectl` would fail with only
+`ApplicationVerificationFailed`, and names the `build` that adds the device. When `devicectl` times out waiting
 for CoreDevice, which can happen right after you log in, update Xcode, or
 connect a device for the first time, the error says to run the command again
 in a minute, and to run `killall CoreDeviceService` if it keeps timing out.

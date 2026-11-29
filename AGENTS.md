@@ -151,7 +151,7 @@ because squash merges preserve that body as the commit message.
 For review findings, verify first, commit locally, reply with the commit, push,
 resolve the thread, and re-fetch it in that order.
 
-<!-- projector:begin 33 -->
+<!-- projector:begin 34 -->
 ## Projector conventions
 
 Projector generates this section. To change it, change the template in

@@ -1,4 +1,4 @@
-<!-- projector:begin 33 -->
+<!-- projector:begin 34 -->
 ## Projector conventions
 
 Projector generates this section. To change it, change the template in
@@ -51,10 +51,11 @@ builds a branch or a pull request in a worktree of its own, keeps each
 target's build, and refuses a pull request whose head it cannot trust.
 Never pass `--allow-untrusted` yourself: tell the person why it refused,
 and build it only once they have read the head's build scripts and said to.
-Build with `--no-install`, and install on the person's device only when they
-ask, because they may be testing another build and a swap makes it look
-broken. To test on their own Mac, or on a device plugged into it, the person
-runs `project ios build <branch or number>` in any checkout. For a crash,
+Build with `--no-install`, with `--device <udid>` for a device you can
+reach, and install on the person's device only when they ask, because they
+may be testing another build and a swap makes it look broken. To test on
+their own Mac, or on a device plugged into it, the person runs
+`project ios build <branch or number>` in any checkout. For a crash,
 run `project ios crashes --device <udid>` for the device they tested on
 when you can reach it. Otherwise, and for a device log, which needs their
 password for `sudo`, ask them to run `project ios crashes` or
@@ -128,10 +129,13 @@ should do first, such as unlocking the phone.
 {ios}
 Prepare a test of the iOS app on the person's device as the `implement`
 skill describes under "Prepare a device test for an iOS app". Push the
-branch and run `project ios build <number> --no-install` before you post
-the request, and install the build only in its start action, with
-`project ios install <number> --device <udid>`, so it never replaces a
-build the person is still testing.
+branch, run `project ios devices --json`, and run
+`project ios build <number> --no-install --device <udid>` for a device it
+lists as `installable` before you post the request, so the build is signed
+for that device. With no `installable` device, build without `--device`.
+Install the build only in its start action, with
+`project ios install <number> --device <udid>` for the device you built
+for, so it never replaces a build the person is still testing.
 {/ios}
 
 When the person picks one of a question's options, the answer reaches you as

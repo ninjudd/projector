@@ -33,7 +33,7 @@ GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COM
            "GIT_COMMITTER_EMAIL": "t@example.com"}
 SRC = Path(__file__).resolve().parents[1] / "src"
 STANDIN = r'''
-import json, os, shutil, subprocess, sys
+import json, os, plistlib, shutil, subprocess, sys
 from pathlib import Path
 
 name = Path(sys.argv[0]).name
@@ -69,6 +69,9 @@ if name == "xcrun":
             sys.exit(scenario["devices_error"])
         Path(option("--json-output")).write_text(json.dumps({"result": {"devices": scenario["devices"]}}))
     elif args[:4] == ["devicectl", "device", "install", "app"]:
+        profile = Path(args[-1]) / "embedded.mobileprovision"
+        if profile.exists() and option("--device") not in plistlib.loads(profile.read_bytes())["ProvisionedDevices"]:
+            sys.exit("ERROR: Failed to install the app on the device. (ApplicationVerificationFailed)")
         record("installed", option("--device"), (Path(args[-1]) / "commit.txt").read_text().strip())
     elif args[:4] == ["devicectl", "device", "process", "launch"]:
         result = pop("launches", "ok")
@@ -97,6 +100,16 @@ if name == "xcodebuild":
         if scenario.get("build_status", 0) == 0:
             app = products / "MyApp.app"
             app.mkdir(parents=True, exist_ok=True)
+            # Like Xcode's automatic signing, a build for one device adds it to the team's profile, and a build
+            # for any device signs with the profile as it stands.
+            destination = option("-destination")
+            if destination.startswith("id=") and scenario.get("registers", True) \
+                    and destination[3:] not in scenario["profile_devices"]:
+                scenario["profile_devices"].append(destination[3:])
+                scenario_path.write_text(json.dumps(scenario))
+            if "macOS" not in destination:
+                (app / "embedded.mobileprovision").write_bytes(
+                    plistlib.dumps({"ProvisionedDevices": scenario["profile_devices"]}))
             commit = subprocess.run(["git", "-C", str(project.parent), "rev-parse", "HEAD"], check=True,
                                     capture_output=True, text=True).stdout
             (app / "commit.txt").write_text(commit)
@@ -117,10 +130,13 @@ if name == "log":
             print(line)
         print("--------------------------------------------------------------------------------------------------")
     sys.exit(0)
+if name == "security":
+    print(Path(option("-i")).read_text())
+    sys.exit(0)
 if name == "cp":
     shutil.copytree(args[-2], args[-1], symlinks=True)
 '''
-TOOLS = ("xcrun", "xcodebuild", "osascript", "open", "log", "sudo")
+TOOLS = ("xcrun", "xcodebuild", "osascript", "open", "log", "sudo", "security")
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -194,7 +210,7 @@ class IosCase(unittest.TestCase):
         self.calls_file.touch()
         self.scenario_file = self.tmp / "scenario.json"
         self.scenario({"devices": [PHONE], "schemes": ["MyApp", "MyApp Development"],
-                       "bundle_id": "com.example.myapp.dev"})
+                       "bundle_id": "com.example.myapp.dev", "profile_devices": ["PHONE-UDID", "TABLET-UDID"]})
         environment = mock.patch.dict(os.environ, {
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "HOME": str(self.home),
             "XDG_STATE_HOME": str(self.tmp / "state"), "IOS_SCENARIO": str(self.scenario_file),
@@ -412,6 +428,49 @@ class DeviceTests(IosCase):
         self.assertIn("Pat's iPhone (PHONE-UDID, connected)", err)
         self.assertIn("Pat's iPad (TABLET-UDID, connected)", err)
         self.assertEqual([], self.calls("xcodebuild"))
+
+    def test_a_build_for_a_device_is_built_for_that_device_and_any_other_build_for_any_device(self) -> None:
+        self.scenario({"devices": [PHONE, TABLET]})
+        self.push("feature", "first")
+
+        self.succeeds("build", "feature", "--iphone")
+        self.succeeds("build", "feature", "--no-install", "--device", "Pat's iPad")
+        self.succeeds("build", "feature", "--no-install")
+
+        self.assertEqual(["id=PHONE-UDID", "id=TABLET-UDID", ios.DEVICE_DESTINATION],
+                         [build[build.index("-destination") + 1] for build in self.builds()])
+
+    def test_a_device_newer_than_the_profile_gets_the_build_because_the_build_adds_it(self) -> None:
+        self.scenario({"profile_devices": []})
+        sha = self.push("feature", "first")
+
+        self.succeeds("build", "feature")
+
+        self.assertEqual([("PHONE-UDID", sha)], self.installed())
+
+    def test_a_kept_build_whose_profile_leaves_the_device_out_is_refused_with_the_build_that_adds_it(self) -> None:
+        self.scenario({"profile_devices": []})
+        sha = self.push("feature", "first")
+        self.succeeds("build", "feature", "--no-install")
+
+        code, _, err = self.project("install", "feature")
+
+        self.assertEqual(1, code)
+        self.assertIn("`project ios build feature --device PHONE-UDID`", err)
+        self.assertEqual([], [call for call in self.calls("xcrun") if "install" in call])
+        self.succeeds("build", "feature", "--device", "PHONE-UDID")
+        self.assertEqual([("PHONE-UDID", sha)], self.installed())
+
+    def test_a_device_the_build_for_it_could_not_add_is_refused_with_how_to_register_it(self) -> None:
+        self.scenario({"profile_devices": [], "registers": False})
+        self.push("feature", "first")
+
+        code, _, err = self.project("build", "feature")
+
+        self.assertEqual(1, code)
+        self.assertIn("was built for Pat's iPhone", err)
+        self.assertIn("Run the app on it once from Xcode", err)
+        self.assertEqual([], [call for call in self.calls("xcrun") if "install" in call])
 
     def test_ipad_picks_the_connected_ipad_beside_a_connected_iphone(self) -> None:
         self.scenario({"devices": [PHONE, TABLET]})

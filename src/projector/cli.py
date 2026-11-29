@@ -1455,7 +1455,8 @@ def add_ios_parser(subcommands) -> None:
     build = command("build", "fetch a branch or a pull request's head, build its app, keep the build, and "
                              "install and open it")
     build.add_argument("target", help="a branch, or a pull request's number")
-    build.add_argument("--no-install", action="store_false", dest="install", help="stop after the build")
+    build.add_argument("--no-install", action="store_false", dest="install",
+                       help="stop after the build, which is for the device a device option names, or any device")
     build.add_argument("--verbose", action="store_true", help="print every line xcodebuild writes")
     build.add_argument("--allow-untrusted", action="store_true",
                        help="build a pull request whose head is not trusted, after you read its build phases "
