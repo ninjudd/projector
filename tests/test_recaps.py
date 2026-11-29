@@ -248,6 +248,91 @@ class RecapAttachments(RecapCase):
             recaps.output(json.dumps({'summary': self.image, 'next_action': None}))
 
 
+class RecentRecapHistory(RecapCase):
+    def test_a_recent_completed_reply_is_usable_when_its_request_is_outside_the_tail(self):
+        path = self.transcript()
+        self.append(path, {'sessionId': 's1', 'uuid': 'old-request', 'type': 'user', 'message': {'content': 'Ancient goal'}},
+                    {'type': 'tool', 'content': 'x' * 1024 * 1024},
+                    {'sessionId': 's1', 'uuid': 'recent-reply', 'type': 'assistant', 'message': {
+                        'content': [{'type': 'text', 'text': '<private-payload>opaque-id</private-payload>The latest labels are fixed.'}], 'stop_reason': 'end_turn'}})
+        self.console.tick()
+        source = self.source()
+        self.assertEqual(('The latest labels are fixed.', 'latest reply', True),
+                         (self.console.sessions['s1'].description.text, self.console.sessions['s1'].description.source, source.idle))
+        self.assertEqual([[{'role': 'assistant', 'text': 'The latest labels are fixed.'}]], source.history)
+        self.assertTrue(read_json(self.folder('s1') / 'recap-request.json')['pending'])
+
+    def test_cold_consoles_start_with_recent_turns_within_the_read_budget(self):
+        for name, backend in (('recent-claude', 'claude'), ('recent-codex', 'codex')):
+            with self.subTest(backend=backend):
+                path = self.transcript(name, backend)
+                if backend == 'claude':
+                    self.exchange(path, name=name, prompt='Ancient goal', turn='old')
+                else:
+                    self.append(path, {'type': 'session_meta', 'payload': {'id': name, 'source': 'cli', 'model_provider': 'openai'}})
+                with path.open('a') as stream:
+                    stream.write((json.dumps({'type': 'tool', 'content': 'x' * 1000}) + '\n') * 4000)
+                if backend == 'claude':
+                    self.exchange(path, name=name, prompt='Fix the latest labels', turn='latest')
+                    self.append(path, {'sessionId': name, 'type': 'system', 'subtype': 'away_summary', 'content': 'Latest labels fixed.'})
+                    expected = 'Latest labels fixed.'
+                else:
+                    self.append(path, {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': 'latest'}},
+                                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Fix the latest labels'}]}},
+                                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Latest labels fixed.'}]}},
+                                {'type': 'event_msg', 'payload': {'type': 'task_complete', 'turn_id': 'latest'}})
+                    expected = 'Fix the latest labels'
+                original = Path.open
+                sizes = []
+                class Counted:
+                    def __init__(self, stream): self.stream = stream
+                    def __enter__(self): self.stream.__enter__(); return self
+                    def __exit__(self, *args): return self.stream.__exit__(*args)
+                    def __getattr__(self, attr): return getattr(self.stream, attr)
+                    def read(self, size=-1):
+                        data = self.stream.read(size)
+                        sizes.append(len(data))
+                        return data
+                def opened(value, *args, **kwargs):
+                    stream = original(value, *args, **kwargs)
+                    return Counted(stream) if value == path else stream
+                self.clock.now += 1
+                with patch.object(Path, 'open', opened):
+                    self.console.tick()
+                source = self.console.metadata.conversation(self.root, name, backend)
+                self.assertEqual((expected, 'Fix the latest labels', True),
+                                 (self.console.sessions[name].description.text, source.request, source.ready))
+                self.assertLessEqual(sum(sizes), session_metadata.READ_BYTES)
+                self.assertNotIn('Ancient goal', recaps.prompt(source))
+
+    def test_cached_completed_revision_survives_a_different_cold_tail_window(self):
+        path = self.transcript()
+        with path.open('a') as stream:
+            stream.write(json.dumps({'type': 'tool', 'content': 'x' * 1024 * 1024}) + '\n')
+        self.exchange(path, prompt='Earlier work', turn='earlier')
+        self.append(path, {'type': 'tool', 'content': 'x' * 160000})
+        self.exchange(path, prompt='Latest work', turn='latest')
+        source = self.source()
+        cached = recaps.recap(source, {'source': 'generated', 'revision': source.revision,
+                                      'summary': 'Latest progress.', 'next_action': None})
+        write_json(self.folder('s1') / 'recap.json', cached)
+        self.append(path, {'type': 'tool', 'content': 'x' * 64000})
+        cold = self.new_console()
+        cold.tick()
+        self.assertEqual('Latest progress.', cold.sessions['s1'].description.text)
+
+    def test_a_large_append_jumps_to_the_latest_completed_turn(self):
+        path = self.transcript()
+        self.exchange(path, prompt='Earlier work')
+        self.console.tick()
+        self.append(path, {'type': 'tool', 'content': 'x' * 1024 * 1024})
+        self.exchange(path, prompt='New work', turn='new')
+        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary', 'content': 'New work complete.'})
+        self.clock.now += 1
+        self.console.tick()
+        self.assertEqual('New work complete.', self.console.sessions['s1'].description.text)
+
+
 class RecapFiles(RecapCase):
     def test_native_recaps_wait_for_complete_records_and_never_cover_later_work(self):
         path = self.transcript()
@@ -268,21 +353,25 @@ class RecapFiles(RecapCase):
         self.assertEqual('Alarms complete.', self.console.sessions['s1'].description.text)
         self.assertEqual('native-model', self.source().model)
 
-    def test_a_cold_console_cannot_replace_a_newer_cache_with_partially_loaded_history(self):
+    def test_a_cold_partial_tail_keeps_the_newer_saved_recap(self):
         path = self.transcript()
         self.exchange(path)
         self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary', 'content': 'Old recap'})
-        first = path.stat().st_size
         self.exchange(path, turn='new', prompt='Add alarms')
-        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary', 'content': 'New recap'})
-        self.console.tick()
-        expected = read_json(self.folder('s1') / 'recap.json')
+        source = self.source()
+        cached = recaps.recap(source, {'source': 'generated', 'revision': source.revision,
+                                      'summary': 'New progress.', 'next_action': None})
+        write_json(self.folder('s1') / 'recap.json', cached)
+        with path.open('a') as stream:
+            stream.write('{"sessionId":"s1","type":"system","subtype":"away_summary","content":"New')
         cold = self.new_console()
-        with patch.object(session_metadata, 'READ_BYTES', first):
-            cold.tick()
-            self.assertEqual(expected, read_json(self.folder('s1') / 'recap.json'))
-            self.clock.now += 1
-            cold.tick()
+        cold.tick()
+        self.assertEqual(('New progress.', cached),
+                         (cold.sessions['s1'].description.text, read_json(self.folder('s1') / 'recap.json')))
+        with path.open('a') as stream:
+            stream.write(' recap"}\n')
+        self.clock.now += 1
+        cold.tick()
         self.assertEqual('New recap', cold.sessions['s1'].description.text)
 
     def test_tool_output_does_not_advance_a_revision_and_replacement_invalidates_the_cache(self):
@@ -299,17 +388,15 @@ class RecapFiles(RecapCase):
         self.assertFalse(recaps.valid(cached, self.source()))
         self.assertEqual('Different work', self.console.recaps.read('s1', 'claude', str(self.home), self.clock.now).text)
 
-    def test_large_utf8_records_remain_incremental_and_skip_sidechains_and_injections(self):
+    def test_recent_utf8_turns_skip_old_partial_records_sidechains_and_injections(self):
         path = self.transcript()
         self.exchange(path, prompt='時計' * 1000)
         self.append(path, {'sessionId': 's1', 'isSidechain': True, 'type': 'user', 'message': {'content': 'Secret side task'}},
                     {'sessionId': 's1', 'isSidechain': True, 'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Secret side result'}], 'stop_reason': 'end_turn'}},
                     {'sessionId': 's1', 'type': 'user', 'isMeta': True, 'message': {'content': 'PROJECTOR WATCH event'}})
-        with patch.object(session_metadata, 'READ_BYTES', 512):
-            for _ in range(40):
-                value = self.source()
-                if value.ready:
-                    break
+        self.exchange(path, prompt='Fix 時計 labels', turn='latest')
+        with patch.object(session_metadata, 'READ_BYTES', 2048):
+            value = self.source()
         self.assertTrue(value.ready)
         request = recaps.prompt(value)
         self.assertIn('時計', request)

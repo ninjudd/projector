@@ -3467,9 +3467,10 @@ The session list has four aligned fields, without headings:
   `1 PR` or `5 PRs`, in orange. The count is blank when there are none.
 - **Recap** describes the goal, progress, and remaining work. It prefers a
   saved native Claude recap or the shared local generated recap. Before the
-  first recap, it shows the latest substantive user request, the registered
-  summary, or an empty description. Generic processes show their registered
-  summaries. Tagged blocks and their contents are excluded from summary input;
+  first recap, it shows the latest substantive user request, a recent
+  completed reply when its request is unavailable, the registered summary,
+  or an empty description. Generic processes show their registered summaries.
+  Tagged blocks and their contents are excluded from summary input;
   surrounding plain text stays visible. Standalone tag markup is omitted
   without removing the following explanation. Questions and requests stay
   in the panel.
@@ -3488,6 +3489,15 @@ Left and Right page through the details; Escape restores the hints. Changing
 home-list selection updates the details for the selected agent. Selecting a
 generic process restores the hints. In a managed chat, press Up, then `p`
 for Details. The prompt draft stays intact.
+
+Startup reads the recent end of each transcript rather than replaying its
+history. Each changed transcript has a 256 KiB read budget, split between
+a small header sample for identity and metadata and the recent tail. The
+console keeps at most eight recent exchanges and follows new records as
+they arrive. A large append skips straight to the recent tail. Partial
+records and turns without a known completion do not trigger generation.
+When the tail contains no usable text, the registered summary is the
+fallback.
 
 Generation uses the session provider's normal usage allowance. It runs only
 while a console has renewed demand, through an isolated request with no

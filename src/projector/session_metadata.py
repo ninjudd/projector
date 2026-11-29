@@ -94,17 +94,16 @@ class Conversation:
 class Transcript:
     def __init__(self, session: str, backend: str) -> None:
         self.session, self.backend = session, backend
-        self.reader = MetadataFile()
+        self.reader = MetadataFile(recent=True)
         self.path: Path | None = None
         self.reset()
 
     def reset(self) -> None:
         self.value = Conversation(self.session, self.backend)
-        self.identity = ""
-        self.chain = ""
+        self.identity = self.session
         self.pending: list[dict] = []
         self.turn = ""
-        self.valid = True
+        self.valid = self.backend != "codex"
         self.messages: set[str] = set()
         self.last_message = ""
 
@@ -123,7 +122,6 @@ class Transcript:
 
     def rewind(self, identity: str) -> None:
         self.identity = identity
-        self.chain = ""
         self.value.revisions.clear()
         self.value.history.clear()
         self.value.native = None
@@ -132,10 +130,10 @@ class Transcript:
         self.pending = []
 
     def answer(self, text: str) -> None:
-        if not self.pending or not text:
-            return
         text = visible(text)
-        if self.pending[-1]["role"] == "assistant":
+        if not text:
+            return
+        if self.pending and self.pending[-1]["role"] == "assistant":
             self.pending[-1]["text"] = (self.pending[-1]["text"] + " " + text)[-8192:]
         else:
             self.pending.append({"role": "assistant", "text": text[-8192:]})
@@ -144,9 +142,9 @@ class Transcript:
         self.value.idle = True
         if not self.pending or not any(one["role"] == "assistant" for one in self.pending):
             return
-        self.chain = digest((self.chain, marker, self.pending))
-        self.value.revision = self.chain
-        self.value.revisions[self.chain] = len(self.value.revisions)
+        revision = digest((self.identity, marker, self.pending))
+        self.value.revision = revision
+        self.value.revisions[revision] = len(self.value.revisions)
         self.value.through_at = watch.seconds_of(at) or 0
         self.value.history = (self.value.history + [self.pending])[-8:]
         self.pending = []
@@ -159,8 +157,6 @@ class Transcript:
         if self.backend == "claude":
             if record.get("sessionId", self.session) != self.session:
                 return
-            if not self.identity:
-                self.identity = marker
             message = record.get("message", {})
             if not isinstance(message, dict):
                 message = {}
@@ -175,10 +171,10 @@ class Transcript:
                 return
             if kind == "user" and text:
                 parent = record.get("parentUuid")
-                if parent in self.messages and parent != self.last_message:
+                if parent and self.messages and parent != self.last_message:
                     self.rewind(digest((self.identity, "branch", parent, marker)))
                 self.start(text, marker)
-            elif kind == "assistant" and self.pending:
+            elif kind == "assistant":
                 self.answer(text)
                 if message.get("stop_reason") == "end_turn":
                     self.finish(marker, record.get("timestamp"))
@@ -242,6 +238,7 @@ class Transcript:
 
 @dataclass
 class MetadataFile:
+    recent: bool = False
     signature: tuple | None = None
     offset: int = 0
     partial: bool = False
@@ -252,6 +249,7 @@ class MetadataFile:
 
     def read(self, path: Path, identifier: str, keys: tuple[str, ...],
              consume: Callable[[dict], None] | None = None, reset: Callable[[], None] | None = None) -> dict[str, dict[str, str]]:
+        header: list[bytes] = []
         try:
             stat = path.stat()
             signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
@@ -270,6 +268,17 @@ class MetadataFile:
                     self.skipping = False
                     self.buffer = self.anchor = b""
                     self.records.clear()
+                    if reset is not None:
+                        reset()
+                if self.recent and stat.st_size - self.offset > budget:
+                    stream.seek(0)
+                    first = stream.read(min(64 * 1024, budget // 4))
+                    header = first.split(b"\n")[:-1]
+                    budget -= len(first) + 1
+                    self.offset = stat.st_size - budget
+                    stream.seek(self.offset - 1)
+                    self.skipping = stream.read(1) != b"\n"
+                    self.buffer = self.anchor = b""
                     if reset is not None:
                         reset()
                 stream.seek(self.offset)
@@ -293,7 +302,7 @@ class MetadataFile:
             self.skipping = True
         self.partial = self.offset >= stat.st_size and bool(self.buffer or self.skipping)
         markers = [('"' + key + '"').encode() for key in keys]
-        for line in lines:
+        for index, line in enumerate([*header, *lines]):
             if consume is None and not any(marker in line for marker in markers):
                 continue
             try:
@@ -302,7 +311,7 @@ class MetadataFile:
                 continue
             if not isinstance(record, dict):
                 continue
-            if consume is not None:
+            if consume is not None and (index >= len(header) or record.get("type") == "session_meta"):
                 try:
                     consume(record)
                 except (ValueError, TypeError, AttributeError):
@@ -313,7 +322,8 @@ class MetadataFile:
             for key in keys:
                 value = record.get(key)
                 if isinstance(value, str) and value.strip():
-                    self.records.setdefault(name, {})[key] = value
+                    if index >= len(header) or key not in self.records.get(name, {}):
+                        self.records.setdefault(name, {})[key] = value
         return self.records
 
 

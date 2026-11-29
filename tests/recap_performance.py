@@ -48,12 +48,18 @@ def main():
                 return Counted(stream, path)
             return stream
         finished = threading.Event()
+        startup = []
         def load():
             try:
                 for _ in range(50):
                     pass_number[0] += 1
                     case.clock.now += 1
+                    started = time.perf_counter()
                     case.console.tick()
+                    if pass_number[0] == 1:
+                        assert len(case.console.sessions) == 10
+                        assert all(one.description.text == 'Clock complete.' for one in case.console.sessions.values()), 'Startup displayed old transcript checkpoints'
+                        startup.append((time.perf_counter() - started) * 1000)
             finally:
                 finished.set()
         latencies = []
@@ -79,6 +85,8 @@ def main():
         assert all(one.description.text == 'Clock complete.' for one in case.console.sessions.values())
         latencies.sort()
         print(json.dumps({'sessions': len(case.console.sessions), 'large_transcript_mib': 10,
+                          'startup_ms': round(startup[0], 3),
+                          'startup_max_bytes_per_file': max(value for (number, _), value in pass_bytes.items() if number == 1),
                           'idle_passes': 100, 'idle_history_opens': idle_reads,
                           'max_bytes_per_file_per_pass': max(pass_bytes.values()),
                           'input_samples': len(latencies),
