@@ -142,7 +142,8 @@ The session list describes progress with a saved Claude recap or a locally
 cached recap generated through the session's provider. Until one is ready,
 it shows the latest user request or registered summary. Generic processes
 keep their registered summaries. Inbox questions and requests remain in the
-selected session's panel.
+selected session's panel. Tagged blocks and their payloads are excluded from
+summary input while surrounding plain text stays visible.
 
 Press `p` on an agent row or in an external agent's panel to inspect recap
 source, age, and refresh errors in the footer. Page with Left and Right;

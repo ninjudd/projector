@@ -3469,9 +3469,9 @@ The session list has four aligned fields, without headings:
   saved native Claude recap or the shared local generated recap. Before the
   first recap, it shows the latest substantive user request, the registered
   summary, or an empty description. Generic processes show their registered
-  summaries. Skill loads and other host instructions are excluded from
-  request fallbacks and recaps. Image attachment metadata is omitted while
-  the text around the attachment stays visible. Questions and requests stay
+  summaries. Tagged blocks and their contents are excluded from summary input;
+  surrounding plain text stays visible. Standalone tag markup is omitted
+  without removing the following explanation. Questions and requests stay
   in the panel.
 - **Updated** leaves one space at the right edge and shows the age of the most recent
   Projector activity: the agent registration's update, an inbox file change,

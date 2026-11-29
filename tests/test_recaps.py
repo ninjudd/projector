@@ -45,6 +45,19 @@ class RecapCase(ConsoleCase):
 
 
 class RecapInstructionFiltering(RecapCase):
+    def test_registered_summaries_drop_tagged_payloads_for_generic_processes(self):
+        write_json(self.folder('generic') / 'agent.json', {
+            'schema_version': 1, 'summary': 'Current work <unknown-event>opaque-id</unknown-event> continues.'})
+        result = self.console.recaps.read('generic', 'shell', str(self.home), self.clock.now)
+        self.assertEqual('Current work continues.', result.text)
+
+    def test_unknown_tagged_blocks_drop_their_payload_and_keep_surrounding_prose(self):
+        path = self.transcript()
+        self.exchange(path, prompt='Fix this. <new-host-event><opaque-id>synthetic-id</opaque-id>Old task</new-host-event> The labels overlap.')
+        self.console.tick()
+        self.assertEqual(('Fix this. The labels overlap.', 'Fix this. The labels overlap.'),
+                         (self.console.sessions['s1'].description.text, self.source().history[0][0]['text']))
+
     def test_injected_claude_prompts_pause_recaps_but_metadata_does_not_start_a_turn(self):
         working = 'agent working or completion unknown'
         for name, text, meta, state, pending in (
@@ -52,6 +65,7 @@ class RecapInstructionFiltering(RecapCase):
                 ('answer', 'ANSWER 3.a', False, working, False),
                 ('command', '<command-message>review</command-message>', False, working, False),
                 ('skill', '<skill>Loaded instructions</skill>', False, working, False),
+                ('notification', '<task-notification><task-id>example-task</task-id><tool-use-id>example-tool</tool-use-id><summary>Old work</summary></task-notification>', False, working, False),
                 ('metadata', '<skill>Loaded instructions</skill>', True, 'refresh queued', True)):
             with self.subTest(name=name):
                 path = self.transcript(name)
@@ -138,32 +152,33 @@ class RecapInstructionFiltering(RecapCase):
         self.assertEqual(('Clock complete.', 'Clock complete.'),
                          (self.console.sessions['s1'].description.text, read_json(self.folder('s1') / 'recap.json')['summary']))
 
-    def test_generated_recaps_reject_host_instructions_in_either_output_field(self):
-        for summary, action in (('<skill>Loaded instructions</skill>', None),
-                                ('Review complete.', '<skills_instructions>Loaded instructions</skills_instructions>')):
-            with self.subTest(summary=summary, action=action), self.assertRaises(recaps.InvalidRecap):
-                recaps.output(json.dumps({'summary': summary, 'next_action': action}))
+    def test_generated_recaps_drop_tagged_actions_and_reject_tag_only_summaries(self):
+        with self.assertRaises(recaps.InvalidRecap):
+            recaps.output(json.dumps({'summary': '<skill>Loaded instructions</skill>', 'next_action': None}))
+        result = recaps.output(json.dumps({'summary': 'Review complete.',
+                                          'next_action': '<skills_instructions>Loaded instructions</skills_instructions>'}))
+        self.assertEqual({'summary': 'Review complete.', 'next_action': None}, result)
 
-    def test_actual_user_markup_remains_visible_in_the_request_fallback(self):
+    def test_tagged_user_content_is_omitted_while_surrounding_prose_remains(self):
         path = self.transcript()
-        self.exchange(path, prompt='<widget><name>Clock</name></widget>')
+        self.exchange(path, prompt='Inspect <widget><name>Clock</name></widget> and fix the layout.')
         self.console.tick()
-        self.assertEqual('<widget><name>Clock</name></widget>', self.console.sessions['s1'].description.text)
+        self.assertEqual('Inspect and fix the layout.', self.console.sessions['s1'].description.text)
 
 
 class RecapAttachments(RecapCase):
     image = '<image name=[Image #1] path="/attachments/example.png">image data</image>[Image #1]'
 
     def test_requests_quoting_attachment_syntax_keep_their_explanation(self):
-        for name, text in (
-                ('prefix', 'Explain the pattern <image name=[Image #1] path= that the recap strips'),
-                ('opening', 'Explain <image name=[Image #1] path="example"> as a literal tag')):
+        for name, text, expected in (
+                ('prefix', 'Explain the pattern <image name=[Image #1] path= that the recap strips', 'Explain the pattern <image name=[Image #1] path= that the recap strips'),
+                ('opening', 'Explain <image name=[Image #1] path="example"> as a literal tag', 'Explain as a literal tag')):
             with self.subTest(name=name):
                 path = self.transcript(name)
                 self.exchange(path, name=name, prompt=text)
                 source = self.source(name)
                 result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
-                self.assertEqual((text, text), (result.text, source.history[0][0]['text']))
+                self.assertEqual((expected, expected), (result.text, source.history[0][0]['text']))
 
     def test_image_attachments_keep_the_caption_in_requests_and_recap_history(self):
         prompt = 'Compare this.\n' + self.image + '\nThe labels overlap.'

@@ -22,28 +22,49 @@ def clean(text: str) -> str:
 
 
 def visible(text: str) -> str:
+    text = without_markup(text)
     text = re.sub(r"(?i)\b(?:sk-(?:ant-)?|gh[opusr]_)[a-z0-9_-]{12,}|\bBearer\s+\S+", "[redacted]", text)
     text = re.sub(r"(?i)\b(api[_-]?key|password|access[_-]?token|secret)\s*[:=]\s*[^\s,;]+", r"\1=[redacted]", text)
     return clean(text)
 
 
+def without_markup(text: str) -> str:
+    if "<" not in text and "[Image #" not in text:
+        return text
+    parts: list[str] = []
+    stack: list[tuple[str, int]] = []
+    openings: dict[str, list[int]] = {}
+    end = 0
+    for tag in re.finditer(r"<(/?)([A-Za-z][A-Za-z0-9_.:-]*)([^<>]*)>", text):
+        parts.append(text[end:tag.start()])
+        name = tag[2].casefold()
+        if tag[1] and name in openings:
+            position = openings[name][-1]
+            del parts[stack[position][1]:]
+            while len(stack) > position:
+                removed, _ = stack.pop()
+                openings[removed].pop()
+                if not openings[removed]:
+                    del openings[removed]
+        elif not tag[1] and not tag[3].rstrip().endswith("/"):
+            openings.setdefault(name, []).append(len(stack))
+            stack.append((name, len(parts)))
+        end = tag.end()
+    parts.append(text[end:])
+    if not end and re.fullmatch(r"\s*<[A-Za-z][A-Za-z0-9_.:-]*\s+[^<>]*[\"'][^<>]*", text):
+        return ""
+    result = " ".join(parts)
+    return re.sub(r"\[Image #\d+\]", "", result) if end or "<" not in text else result
+
+
 def injected(text: str) -> bool:
     injections = ("PROJECTOR WATCH", "PEER MESSAGE", "PEER REPLY", "ANSWER ", "DONE ", "STARTED ", "UNCLEAR ",
-                  "DECLINED ", "<system-reminder>", "<environment_context>", "<command-message>",
-                  "<local-command-caveat>", "<context_summary>", "# AGENTS.md instructions",
-                  "You are performing a CONTEXT")
-    text = text.lstrip()
-    return text.startswith(injections) or bool(re.match(r"<(?:skill|skills_instructions)(?:\s|>)", text))
-
-
-def without_attachments(text: str) -> str:
-    image = r"<image\s+name=\[Image #(\d+)\]\s+path=[\"']"
-    text = re.sub(image + r"[^>]*>.*?</image>(?:\s*\[Image #\1\])?", " ", text, flags=re.S)
-    return re.sub(image + r"[^>]*\Z", " ", text, flags=re.S)
+                  "DECLINED ", "# AGENTS.md instructions", "You are performing a CONTEXT")
+    return text.lstrip().startswith(injections) or bool(text.strip() and "<" in text and not without_markup(text).strip())
 
 
 def user_text(text: str) -> str:
-    text = without_attachments(text)
+    text = without_markup(text)
     if injected(text):
         return ""
     return visible(text)[:8192]
@@ -165,7 +186,7 @@ class Transcript:
                 self.finish(marker, record.get("timestamp"))
             elif kind == "system" and record.get("subtype") == "away_summary":
                 content = record.get("content")
-                content = clean(without_attachments(content)) if isinstance(content, str) else ""
+                content = clean(without_markup(content)) if isinstance(content, str) else ""
                 if content and not injected(content) and self.value.revision:
                     self.value.native = {"source": "claude-native", "revision": self.value.revision,
                         "through_at": self.value.through_at, "generated_at": watch.seconds_of(record.get("timestamp")) or 0,
