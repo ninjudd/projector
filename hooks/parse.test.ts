@@ -9,6 +9,7 @@ import {
   parseSubscriptions,
   subscribedOf,
   watchRootOf,
+  worktreePathOf,
 } from './parse'
 
 const VARIABLES: Record<string, string> = { HOME: '/home/ada' }
@@ -531,5 +532,15 @@ describe('the daemon’s files', () => {
       state: 'OPEN',
       isLoading: true,
     })
+  })
+})
+
+describe('EnterWorktree', () => {
+  test('reads the path a call enters, and none from a call that creates a worktree by name', () => {
+    expect(worktreePathOf({ path: '/w/.claude/worktrees/made' })).toBe('/w/.claude/worktrees/made')
+    expect(worktreePathOf({ name: 'fresh' })).toBeUndefined()
+    expect(worktreePathOf({ path: '' })).toBeUndefined()
+    expect(worktreePathOf({ path: 7 })).toBeUndefined()
+    expect(worktreePathOf(undefined)).toBeUndefined()
   })
 })

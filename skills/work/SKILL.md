@@ -157,6 +157,15 @@ depends on two open stacks. Before you start pieces side by side, check
 which files each changes and which depend on which, so that pieces that
 overlap go in one stack from the start.
 
+A permission prompt stops the work as surely as a question and gets no
+answer while the user is away, so take the route that raises none. In
+Claude Code, start each new worktree with `EnterWorktree` and a `name`,
+after `ExitWorktree` with `keep` when the session is already in one, and
+then fetch and reset the empty branch, as `../implement/SKILL.md`
+describes. Enter a worktree by `path` only once an earlier turn has
+created it, never in the same batch as the command that creates it,
+because Claude Code asks a person about a path that holds no checkout.
+
 Questions do not stop the work. Post each call you want the user to
 confirm with `ask` as you make it, with what you built on it, and keep
 going, as [Decide what you can](#decide-what-you-can) describes. In the

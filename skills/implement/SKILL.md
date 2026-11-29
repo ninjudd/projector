@@ -61,6 +61,14 @@ check that `git merge-base HEAD origin/<default branch>` prints the fetched
 tip, as `git rev-parse origin/<default branch>` does. While the new branch
 holds nothing, start it again from that tip when it is behind.
 
+In Claude Code, make the worktree for a new branch with `EnterWorktree` and
+a `name`, then fetch and reset it as above, rather than with
+`git worktree add`. Claude Code asks a person before it enters a `path`
+that holds no checkout yet, which happens when the command that creates it
+runs in the same batch or is refused, and an unattended session waits on
+that prompt. Projector's hooks refuse such an entry with this advice, so
+enter a worktree by `path` only once an earlier turn has created it.
+
 Apply the review method's passes to your own change before a review does;
 `../review-pr/method.md` § 3 describes them, and three apply to nearly every
 change:
