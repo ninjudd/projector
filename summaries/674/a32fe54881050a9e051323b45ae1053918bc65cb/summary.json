@@ -1,0 +1,114 @@
+{
+ "version": 1,
+ "name": "Clean label recheck loop",
+ "project": "",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 674,
+  "title": "Recheck the clean label until the head and its review settle",
+  "head": "a32fe54881050a9e051323b45ae1053918bc65cb",
+  "headRef": "keep-clean-on-signed-off-replacement-head",
+  "base": "e12de5af972deeced5ced01c2d80a344dbea7263",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "Projector marks a pull request with the <code>clean</code> label when its newest review of the current head signed that head off. A repository that requires the <code>projector/review</code> status also runs a small GitHub Actions workflow, <code>.github/workflows/projector-clean.yml</code>, that takes the label off when someone pushes a commit, because a new head has no review yet.",
+   "That workflow has to cope with reviews that run at the same moment it does. The released version read the head and its status a fixed number of times, so three interleavings left the label wrong: a signed-off head pushed while the step gave the label back lost it, a review that signed off a pushed head could have its label taken away, and a newer failing review of the same head could end up labeled <code>clean</code>.",
+   "This change replaces the fixed sequence with a loop. Each pass removes the label, reads the head and its status, and stops with the label off unless the head is signed off. Otherwise it gives the label back and reads again, and it stops only when neither the head nor its status changed. The change also teaches <code>project init</code> to recognize the previous workflow, so repositories get the fix."
+  ],
+  "cards": [
+   {
+    "id": "terms",
+    "title": "Terms",
+    "html": "<ul class=\"tight\"><li><b>Signed off</b>: the head's <code>projector/review</code> commit status is <code>success</code>, which a clean review posts.</li><li><b>Give the label back</b>: the step re-adds <code>clean</code> after it removed it, because a review signed the head off in between.</li><li><b>Earlier workflow digest</b>: the SHA-256 of a workflow an earlier release wrote, which tells <code>init</code> the file is unedited and safe to replace.</li></ul>"
+   },
+   {
+    "id": "review",
+    "title": "Review so far",
+    "html": "<p>One open finding: <code>docs/cli.md</code> still says a push during the give-back always takes the label off, which the loop changed.</p>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "loop",
+   "title": "The recheck loop",
+   "kicker": "How the workflow step decides whether the label stays",
+   "intro": [
+    "The step first keeps the label when the current head is already signed off. Otherwise it enters the loop, where every edit it makes is followed by a read, so it never edits after it last saw the state. That is what lets a review that runs during the step set the label itself without the step undoing it.",
+    "<ol><li>Remove the label, then read the head and its status.</li><li>If the status is not <code>success</code>, stop with the label off.</li><li>Otherwise add the label back, then read the head and its status again.</li><li>If both are unchanged, stop with the label on; otherwise go back to step 1.</li></ol>"
+   ],
+   "checks": [
+    {
+     "kind": "context",
+     "text": "The loop repeats only when a push moved the head or a newer review changed the status between two reads, so outside events bound it."
+    }
+   ],
+   "files": [
+    {
+     "path": "src/projector/templates/clean-workflow.yml",
+     "note": "The template <code>init</code> renders; the loop and its header comment.",
+     "checks": [
+      {
+       "kind": "flag",
+       "line": 21,
+       "text": "Open review finding: <code>docs/cli.md</code> lines 542 to 544 still say that when a push moved the head during the give-back, the step takes the label off again. The loop now gives it back when the pushed head is signed off; update that sentence."
+      }
+     ]
+    },
+    {
+     "path": ".github/workflows/projector-clean.yml",
+     "note": "This repository's own copy, regenerated from the template.",
+     "checks": [
+      {
+       "kind": "verify",
+       "text": "Differs from the template only where <code>{label}</code> and <code>{context}</code> are substituted; checked with <code>diff</code>."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "init",
+   "title": "Replacing the previous workflow",
+   "kicker": "Letting init deliver the fix to existing repositories",
+   "intro": [
+    "<code>init</code> overwrites the workflow only when the file matches, byte for byte, one an earlier release wrote, and keeps a hand-edited copy. Without the previous release's digest, every repository would keep its 0.8.15 to 0.10.20 copy as if someone had edited it."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "src/projector/review.py",
+     "note": "Adds the 0.8.15 to 0.10.20 workflow's digest to <code>EARLIER_CLEAN_WORKFLOWS</code>.",
+     "checks": [
+      {
+       "kind": "verify",
+       "line": 1155,
+       "text": "The digest equals the SHA-256 of the base commit's generated workflow, and the template last changed in #436, first tagged v0.8.15."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tests",
+   "title": "Tests",
+   "kicker": "Step tests for each race, and init's replacement",
+   "intro": [
+    "The step tests run the generated script under <code>bash -e</code> against a stub <code>gh</code>, which now logs reads as well as edits so a test can assert the step's last command was a read. One test per race checks the edits in order and the final label state, and the init test now runs once for each earlier workflow."
+   ],
+   "checks": [
+    {
+     "kind": "verify",
+     "text": "<code>CleanWorkflowStepTests</code> passes, 10 tests, and CI's <code>check</code> job passed at this head."
+    }
+   ],
+   "files": [
+    {
+     "path": "tests/test_projector.py"
+    }
+   ]
+  }
+ ]
+}
