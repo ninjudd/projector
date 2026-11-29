@@ -1,0 +1,67 @@
+diff --git a/docs/plugins.md b/docs/plugins.md
+index ce675fe7..01e0b05c 100644
+--- a/docs/plugins.md
++++ b/docs/plugins.md
+@@ -299,7 +299,9 @@ not subscribed to before.
+    #258 findings grace Name the reviewed head in a rev… reviewing · passing 5m
+         reviewer · sig-head · +84 −1 in 5 files · checks passing · reviewing
+         7: Discuss  8: Dismiss
+-        open in github  open in vercel  open in projector
++        open in github
++        open in vercel
++        open in projector
+         - src/review.py 1 finding
+           :412 · ada · P2 · The signature names the base, not the head
+         + docs/cli.md 1 finding
+@@ -464,8 +466,10 @@ default text color. The labels come last on the line, so a narrow terminal
+ cuts them first. Below that come two actions, side by side on one line, on
+ the digits `7` and `8`, as [Use the panel from the
+ keyboard](#use-the-panel-from-the-keyboard) describes. The links to the
+-pull request follow, side by side on the next line, and then the unresolved
+-review threads, gathered under their files:
++pull request follow, one to a line, because a terminal that cannot draw
++hyperlinks, as on a remote machine, shows each link's URL after its text,
++and a row of them would wrap inside a URL the terminal could then no longer
++open. Then come the unresolved review threads, gathered under their files:
+ 
+ - **Discuss** puts the pull request's number in the prompt at the
+   cursor, as `#258`, or as `owner/repo#258` in lowercase when the panel
+diff --git a/hooks/panel.test.tsx b/hooks/panel.test.tsx
+index 60ccde0a..cdfb5785 100644
+--- a/hooks/panel.test.tsx
++++ b/hooks/panel.test.tsx
+@@ -1203,7 +1203,8 @@ test('a press on a pull request’s number opens its drawer, and discuss puts it
+   expect(await rowOf(ui, 'actions:x/y#7')).toEqual(['discuss:x/y#7 7 Discuss', 'dismiss:x/y#7 8 Dismiss'])
+   const linksOf = async (key: string) => {
+     const row = await ui.find({ key: `links:${key}` })
+-    expect([row?.props.flexDirection, row?.props.columnGap]).toEqual(['row', 2])
++    // A row would wrap a terminal's plain `text (url)` links mid-URL, so each takes its own line.
++    expect([row?.props.flexDirection, row?.props.columnGap]).toEqual(['column', undefined])
+     return ((row?.children ?? []) as unknown[]).flat().map(part => (part as Line).props?.key)
+   }
+   expect(await linksOf('x/y#7')).toEqual(['github:x/y#7', 'vercel:x/y#7', 'projector:x/y#7'])
+@@ -1228,7 +1229,7 @@ test('a press on a pull request’s number opens its drawer, and discuss puts it
+   await ui.press({ key: 'pr:x/y#7' })
+   expect(await ui.find({ key: 'github:x/y#7' })).toBeUndefined()
+ 
+-  // #1's description links no Projector summary, so its drawer's links line holds the GitHub link alone.
++  // #1's description links no Projector summary, so its drawer's links hold the GitHub link alone.
+   await ui.press({ key: 'pr:o/r#1' })
+   await clock.settle()
+   expect(await linksOf('o/r#1')).toEqual(['github:o/r#1'])
+diff --git a/hooks/register.tsx b/hooks/register.tsx
+index 9484c8b8..e086eac9 100644
+--- a/hooks/register.tsx
++++ b/hooks/register.tsx
+@@ -2566,7 +2566,10 @@ export const register: Register = on => {
+                   },
+                 ],
+           )}
+-          <Box key={`links:${key}`} flexDirection="row" columnGap={2}>
++          {/* One link to a line, because a terminal without hyperlinks draws
++              each as its text then its URL, and a row of those wraps inside
++              a URL, which the terminal can then no longer open. */}
++          <Box key={`links:${key}`} flexDirection="column">
+             <Markdown key={`github:${key}`} text={`[open in github](${pr.url})`} />
+             {shownPreview?.drawer === key && shownPreview.url !== null && (
+               <Markdown key={`vercel:${key}`} text={`[open in vercel](${shownPreview.url})`} />

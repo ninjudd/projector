@@ -1,0 +1,83 @@
+{
+ "version": 1,
+ "name": "Drawer links one per line",
+ "project": "",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 676,
+  "title": "Put each of a pull request's drawer links on its own line",
+  "head": "5dfbbd6f4993f27c718ea4d3578fa8c1d7ab04ba",
+  "headRef": "drawer-links-one-per-line",
+  "base": "04c5dffd83254b7b353fc515602c89814a931eff",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "The <code>/projector</code> panel in Claude Code lists your pull requests. Press a pull request's number and its <b>drawer</b> opens beneath it. The drawer shows the pull request's facts, two actions (<b>Discuss</b> and <b>Dismiss</b>), up to three links (<code>open in github</code>, <code>open in vercel</code>, <code>open in projector</code>), and the unresolved review threads.",
+   "Some terminals cannot draw OSC 8 hyperlinks, which are clickable text that hides its URL. An SSH session is a common case. Those terminals print each link as its text followed by its URL, such as <code>open in vercel (https://…vercel.app)</code>. The drawer put its three links on one row, so with real URLs the row ran past the panel's width. The renderer then wrapped it in the middle of a URL, and the terminal could not open a URL split across two lines.",
+   "This pull request puts each link on its own line. A URL now stays whole as long as it fits the panel's width. The plugin API cannot tell whether the terminal draws hyperlinks, so the layout is the same everywhere. A terminal that does draw them spends two more lines on an open drawer."
+  ],
+  "cards": [
+   {
+    "id": "review",
+    "title": "Review",
+    "html": "<ul class=\"tight\"><li>The Projector review of <code>5dfbbd6</code> is clean, with no finding threads.</li><li>The <code>review.gate</code> command, the 270 hooks tests, and the <code>check</code> CI job passed on this head.</li></ul>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "drawer",
+   "title": "Stack the drawer's links",
+   "kicker": "The links box becomes a column, and its test asserts the new layout",
+   "intro": [
+    "The drawer draws its links inside one Ink <code>Box</code>, a layout container that arranges its children in a row or a column. The change switches that box from a row with a two-column gap to a column, so each link takes its own line. The links, their keys, and the conditions that show the Vercel and Projector links are unchanged.",
+    "The panel test that opens a drawer read the box's layout props through its <code>linksOf</code> helper. It now expects a column with no gap."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "hooks/register.tsx",
+     "note": "The plugin's hooks module. In <code>drawPrDrawer</code>, the links <code>Box</code> becomes <code>flexDirection=\"column\"</code>, with a comment on why.",
+     "checks": [
+      {
+       "kind": "verify",
+       "text": "Nothing else in the module counts the drawer's lines or assumes the links fit on one row. Checked by searching the module for code that reads the links box or the drawer's height.",
+       "line": 2572
+      },
+      {
+       "kind": "context",
+       "text": "The comment on <code>threadLabel</code> already says the same thing about this terminal behavior: it is why thread labels are cut by hand rather than truncated, so the URL after them survives."
+      }
+     ]
+    },
+    {
+     "path": "hooks/panel.test.tsx",
+     "note": "The drawer test's <code>linksOf</code> helper now asserts the column layout.",
+     "checks": [
+      {
+       "kind": "verify",
+       "text": "The test can catch the regression. Checked by reading the assertion: it compares the box's <code>flexDirection</code> and <code>columnGap</code> exactly, so the old <code>row</code> layout with a gap of 2 fails it.",
+       "line": 1207
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "docs",
+   "title": "Document the layout",
+   "kicker": "The panel guide shows one link per line and says why",
+   "intro": [
+    "<code>docs/plugins.md</code> describes the panel. Its sample drawer now shows the three links on three lines, and the prose under it gives the reason: a row of plain <code>text (url)</code> links would wrap inside a URL."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "docs/plugins.md",
+     "note": "The sample drawer and its description match the new layout."
+    }
+   ]
+  }
+ ]
+}
