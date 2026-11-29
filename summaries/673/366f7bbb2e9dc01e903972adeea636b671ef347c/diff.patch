@@ -1,0 +1,360 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 84eee70a..b94bfa06 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -151,7 +151,7 @@ because squash merges preserve that body as the commit message.
+ For review findings, verify first, commit locally, reply with the commit, push,
+ resolve the thread, and re-fetch it in that order.
+ 
+-<!-- projector:begin 33 -->
++<!-- projector:begin 34 -->
+ ## Projector conventions
+ 
+ Projector generates this section. To change it, change the template in
+diff --git a/docs/cli.md b/docs/cli.md
+index 577caaab..33f5d9f3 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -5451,7 +5451,8 @@ command-line tools on macOS, and exits 69 without them.
+ ```sh
+ project ios build 12                  # pull request 12, installed and opened on the connected device
+ project ios build feature/login       # a branch
+-project ios build 12 --no-install     # build only
++project ios build 12 --no-install     # build only, for any device
++project ios build 12 --no-install --iphone  # build only, for the connected iPhone
+ project ios install 12                # put pull request 12's kept build on the device again
+ project ios devices                   # paired devices, and which can take an install
+ project ios crashes                   # the app's newest crash reports, copied and summarized
+@@ -5484,7 +5485,17 @@ Each of `build`, `install`, `crashes`, and `logs` takes these options:
+ Without a device option, the commands use the one device that is connected,
+ and refuse none or several with the list of paired devices. `build` checks
+ the device before it builds, and waits up to five minutes for you to unlock
+-a locked device before it opens the app. When `devicectl` times out waiting
++a locked device before it opens the app.
++
++`build` builds for the device it installs on, or the one a device option
++names with `--no-install`, so Xcode's automatic signing adds a device that
++the app's provisioning profile lacks, such as one added to the team after
++the profile was made. With `--no-install` and no device option, it builds
++for any device, which signs with the profile Xcode already has. Before
++`build` or `install` puts an app on a device, it checks that the app's
++profile includes the device. When it does not, the command refuses the
++install, because `devicectl` would fail with only
++`ApplicationVerificationFailed`, and names the `build` that adds the device. When `devicectl` times out waiting
+ for CoreDevice, which can happen right after you log in, update Xcode, or
+ connect a device for the first time, the error says to run the command again
+ in a minute, and to run `killall CoreDeviceService` if it keeps timing out.
+diff --git a/skills/implement/SKILL.md b/skills/implement/SKILL.md
+index c613d664..042a0eaa 100644
+--- a/skills/implement/SKILL.md
++++ b/skills/implement/SKILL.md
+@@ -262,18 +262,22 @@ way, and post the request only once the build has succeeded:
+ 
+ 1. Push the branch, so the person's own run of `project ios build` fetches
+    the commit you built.
+-2. Run `project ios build <number> --no-install`, in the background when
+-   the host allows it. When it refuses the pull request as untrusted, never
+-   pass `--allow-untrusted` yourself: tell the person why it refused, and
+-   build it only once they have read the head's build scripts and said to.
+-3. Run `project ios devices --json`. When a device in it is `installable`,
+-   give the request the start action `Install #<number>'s build of <app> on
+-   your <device> and open it`, naming that device. On `STARTED`, run
++2. Run `project ios devices --json`.
++3. Run `project ios build <number> --no-install`, in the background when
++   the host allows it. When a device in the list is `installable`, add
++   `--device <udid>` with its UDID: a build for the device lets Xcode add it
++   to the app's provisioning profile, which the install needs. When the
++   build refuses the pull request as untrusted, never pass
++   `--allow-untrusted` yourself: tell the person why it refused, and build
++   it only once they have read the head's build scripts and said to.
++4. When a device is `installable`, give the request the start action
++   `Install #<number>'s build of <app> on your <device> and open it`,
++   naming the device you built for. On `STARTED`, run
+    `project ios install <number> --device <udid>` with its UDID, so the
+    install reaches the device the start action names even when another one
+    is connected by then. Then mark the request `ready`, or `block` it with
+    the reason the error gives, such as a locked phone.
+-4. In the request's steps, always give the command
++5. In the request's steps, always give the command
+    `project ios build <number>`, to run in any checkout of the repository on
+    the Mac the device is plugged into. When no device is `installable`, you
+    cannot reach one from here, for example because you run on another
+diff --git a/src/projector/cli.py b/src/projector/cli.py
+index 5250f2af..7ec1e972 100644
+--- a/src/projector/cli.py
++++ b/src/projector/cli.py
+@@ -1357,7 +1357,8 @@ def command(name: str, help_text: str, chooses: bool = True) -> argparse.Argumen
+     build = command("build", "fetch a branch or a pull request's head, build its app, keep the build, and "
+                              "install and open it")
+     build.add_argument("target", help="a branch, or a pull request's number")
+-    build.add_argument("--no-install", action="store_false", dest="install", help="stop after the build")
++    build.add_argument("--no-install", action="store_false", dest="install",
++                       help="stop after the build, which is for the device a device option names, or any device")
+     build.add_argument("--verbose", action="store_true", help="print every line xcodebuild writes")
+     build.add_argument("--allow-untrusted", action="store_true",
+                        help="build a pull request whose head is not trusted, after you read its build phases "
+diff --git a/src/projector/ios.py b/src/projector/ios.py
+index e63584c8..6c1c853b 100644
+--- a/src/projector/ios.py
++++ b/src/projector/ios.py
+@@ -7,6 +7,7 @@
+ import glob
+ import json
+ import os
++import plistlib
+ import re
+ import shutil
+ import subprocess
+@@ -449,14 +450,16 @@ def copy_app(source: Path, destination: Path) -> None:
+         shutil.copytree(source, destination, symlinks=True)
+ 
+ 
+-def keep(state: State, app: str, scheme: str, target: Target, sha: str, product: Product, mac: bool) -> Kept:
++def keep(state: State, app: str, scheme: str, target: Target, sha: str, product: Product, mac: bool,
++         device: Optional[Device]) -> Kept:
+     folder = state.builds / quote(app, safe=" ") / target.key
+     if folder.exists():
+         shutil.rmtree(folder)
+     folder.mkdir(parents=True)
+     copy_app(product.path, folder / product.name)
+     record = {"app": app, "scheme": scheme, "target": target.text, "branch": target.branch, "sha": sha,
+-              "destination": "mac" if mac else "device", "product": product.name, "bundle_id": product.bundle_id,
++              "destination": "mac" if mac else "device", "device": device.udid if device else None,
++              "product": product.name, "bundle_id": product.bundle_id,
+               "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+     (folder / RECORD).write_text(json.dumps(record, indent=2) + "\n")
+     return Kept(folder, record)
+@@ -502,9 +505,35 @@ def kept_app(state: State, app: Optional[str]) -> Kept:
+ 
+ # Install and open
+ 
++def provisioned(app: Path) -> Optional[list[str]]:
++    """The UDIDs the app's provisioning profile lets it run on, or None when it has no profile or its profile
++    lets it run on every device."""
++    profile = app / "embedded.mobileprovision"
++    if not profile.is_file():
++        return None
++    entries = plistlib.loads(tool(["security", "cms", "-D", "-i", str(profile)]).encode())
++    return None if entries.get("ProvisionsAllDevices") else entries.get("ProvisionedDevices") or []
++
++
++def left_out(device: Device, kept: Kept) -> str:
++    if kept.record.get("device") == device.udid:
++        return (f"{kept.described} was built for {device.name}, but its provisioning profile still leaves the "
++                f"device out, so the install would fail. Run the app on it once from Xcode, which registers the "
++                f"device with the signing team, then build again")
++    return (f"{kept.described} was signed with a provisioning profile that leaves out {device.name}, so the "
++            f"install would fail. Run `project ios build {kept.record['target']} --device {device.udid}`: a build "
++            f"for the device has Xcode add it to the profile")
++
++
+ def install_on(device: Device, kept: Kept) -> None:
+     """Install the kept build and open it. A locked device takes the install but refuses the launch, as it
+-    often is by the time a build ends, so the launch waits for the unlock."""
++    often is by the time a build ends, so the launch waits for the unlock.
++
++    A build that no device was chosen for keeps whatever profile Xcode had, which may predate the device, and
++    `devicectl` then fails with only `ApplicationVerificationFailed`, so the profile is checked first."""
++    devices = provisioned(kept.app_path)
++    if devices is not None and device.udid not in devices:
++        raise IosError(left_out(device, kept))
+     tool(["xcrun", "devicectl", "device", "install", "app", "--quiet", "--device", device.udid,
+           str(kept.app_path)])
+     print(f"Installed {kept.described} on {device.name}.", flush=True)
+@@ -781,20 +810,22 @@ def build(checkout: Path, text: str, *, app: Optional[str], project_setting: Opt
+     require_tools()
+     repo = review.origin_repo(checkout)
+     state = state_for(repo)
+-    device = target_device(mac, wanted, kind) if install else None
++    device = target_device(mac, wanted, kind) if install or wanted or kind else None
+     with locked(state, f"build {text}"):
+         target = resolve_target(repo, text, allow_untrusted)
+         sha = place_worktree(checkout, state, target)
+         project = find_project(state.worktree, project_setting)
+         name = app or project.stem
+         scheme = choose_scheme(project, name)
+-        destination = MAC_DESTINATION if mac else DEVICE_DESTINATION
++        # Building for the device, rather than any device, lets automatic signing add it to the profile.
++        destination = MAC_DESTINATION if mac else f"id={device.udid}" if device else DEVICE_DESTINATION
+         product = read_product(project, scheme, destination, state.derived)
+         commit = review.git("-C", str(state.worktree), "log", "-1", "--format=%h %s")
+-        print(f"Building {scheme}{' for this Mac' if mac else ''} from {target.branch} at {commit}", flush=True)
++        built_for = " for this Mac" if mac else f" for {device.name}" if device else ""
++        print(f"Building {scheme}{built_for} from {target.branch} at {commit}", flush=True)
+         run_build(["xcodebuild", "build", *project_args(project), "-scheme", scheme, "-destination", destination,
+                    "-derivedDataPath", str(state.derived), "-allowProvisioningUpdates"], state.log, verbose)
+-        kept = keep(state, name, scheme, target, sha, product, mac)
++        kept = keep(state, name, scheme, target, sha, product, mac, device)
+         if not install:
+             return
+         if device is None:
+diff --git a/src/projector/templates/agents-block.md b/src/projector/templates/agents-block.md
+index 1b2ab2bd..89cca90f 100644
+--- a/src/projector/templates/agents-block.md
++++ b/src/projector/templates/agents-block.md
+@@ -1,4 +1,4 @@
+-<!-- projector:begin 33 -->
++<!-- projector:begin 34 -->
+ ## Projector conventions
+ 
+ Projector generates this section. To change it, change the template in
+@@ -51,10 +51,11 @@ builds a branch or a pull request in a worktree of its own, keeps each
+ target's build, and refuses a pull request whose head it cannot trust.
+ Never pass `--allow-untrusted` yourself: tell the person why it refused,
+ and build it only once they have read the head's build scripts and said to.
+-Build with `--no-install`, and install on the person's device only when they
+-ask, because they may be testing another build and a swap makes it look
+-broken. To test on their own Mac, or on a device plugged into it, the person
+-runs `project ios build <branch or number>` in any checkout. For a crash,
++Build with `--no-install`, with `--device <udid>` for a device you can
++reach, and install on the person's device only when they ask, because they
++may be testing another build and a swap makes it look broken. To test on
++their own Mac, or on a device plugged into it, the person runs
++`project ios build <branch or number>` in any checkout. For a crash,
+ run `project ios crashes --device <udid>` for the device they tested on
+ when you can reach it. Otherwise, and for a device log, which needs their
+ password for `sudo`, ask them to run `project ios crashes` or
+@@ -128,10 +129,13 @@ should do first, such as unlocking the phone.
+ {ios}
+ Prepare a test of the iOS app on the person's device as the `implement`
+ skill describes under "Prepare a device test for an iOS app". Push the
+-branch and run `project ios build <number> --no-install` before you post
+-the request, and install the build only in its start action, with
+-`project ios install <number> --device <udid>`, so it never replaces a
+-build the person is still testing.
++branch, run `project ios devices --json`, and run
++`project ios build <number> --no-install --device <udid>` for a device it
++lists as `installable` before you post the request, so the build is signed
++for that device. With no `installable` device, build without `--device`.
++Install the build only in its start action, with
++`project ios install <number> --device <udid>` for the device you built
++for, so it never replaces a build the person is still testing.
+ {/ios}
+ 
+ When the person picks one of a question's options, the answer reaches you as
+diff --git a/tests/test_instructions.py b/tests/test_instructions.py
+index 49a6e593..5d1d8c9c 100644
+--- a/tests/test_instructions.py
++++ b/tests/test_instructions.py
+@@ -45,6 +45,7 @@
+     31: "1f15d5b03db14f17ad4d09f2e1de72e4799ca19a057a2466f5f884f5c3ad25da",
+     32: "3d7d344cdc97f0cf53bbe86a7701656347b19cc84559bd1f3a560de86c5d1cb5",
+     33: "a44203f4af2c4f5acbf872b2b93ec9addc7cc776f1bfd3bdc2624e64ecc915ee",
++    34: "313228863055649a10250c05e5e9f9567953d3c4f354107e2253d134c2e9b66a",
+ }
+ 
+ 
+diff --git a/tests/test_ios.py b/tests/test_ios.py
+index f133e74a..e5eb9d75 100644
+--- a/tests/test_ios.py
++++ b/tests/test_ios.py
+@@ -33,7 +33,7 @@
+            "GIT_COMMITTER_EMAIL": "t@example.com"}
+ SRC = Path(__file__).resolve().parents[1] / "src"
+ STANDIN = r'''
+-import json, os, shutil, subprocess, sys
++import json, os, plistlib, shutil, subprocess, sys
+ from pathlib import Path
+ 
+ name = Path(sys.argv[0]).name
+@@ -69,6 +69,9 @@ def pop(key, default):
+             sys.exit(scenario["devices_error"])
+         Path(option("--json-output")).write_text(json.dumps({"result": {"devices": scenario["devices"]}}))
+     elif args[:4] == ["devicectl", "device", "install", "app"]:
++        profile = Path(args[-1]) / "embedded.mobileprovision"
++        if profile.exists() and option("--device") not in plistlib.loads(profile.read_bytes())["ProvisionedDevices"]:
++            sys.exit("ERROR: Failed to install the app on the device. (ApplicationVerificationFailed)")
+         record("installed", option("--device"), (Path(args[-1]) / "commit.txt").read_text().strip())
+     elif args[:4] == ["devicectl", "device", "process", "launch"]:
+         result = pop("launches", "ok")
+@@ -97,6 +100,16 @@ def pop(key, default):
+         if scenario.get("build_status", 0) == 0:
+             app = products / "MyApp.app"
+             app.mkdir(parents=True, exist_ok=True)
++            # Like Xcode's automatic signing, a build for one device adds it to the team's profile, and a build
++            # for any device signs with the profile as it stands.
++            destination = option("-destination")
++            if destination.startswith("id=") and scenario.get("registers", True) \
++                    and destination[3:] not in scenario["profile_devices"]:
++                scenario["profile_devices"].append(destination[3:])
++                scenario_path.write_text(json.dumps(scenario))
++            if "macOS" not in destination:
++                (app / "embedded.mobileprovision").write_bytes(
++                    plistlib.dumps({"ProvisionedDevices": scenario["profile_devices"]}))
+             commit = subprocess.run(["git", "-C", str(project.parent), "rev-parse", "HEAD"], check=True,
+                                     capture_output=True, text=True).stdout
+             (app / "commit.txt").write_text(commit)
+@@ -117,10 +130,13 @@ def pop(key, default):
+             print(line)
+         print("--------------------------------------------------------------------------------------------------")
+     sys.exit(0)
++if name == "security":
++    print(Path(option("-i")).read_text())
++    sys.exit(0)
+ if name == "cp":
+     shutil.copytree(args[-2], args[-1], symlinks=True)
+ '''
+-TOOLS = ("xcrun", "xcodebuild", "osascript", "open", "log", "sudo")
++TOOLS = ("xcrun", "xcodebuild", "osascript", "open", "log", "sudo", "security")
+ 
+ 
+ def git(cwd: Path, *args: str) -> str:
+@@ -194,7 +210,7 @@ def setUp(self) -> None:
+         self.calls_file.touch()
+         self.scenario_file = self.tmp / "scenario.json"
+         self.scenario({"devices": [PHONE], "schemes": ["MyApp", "MyApp Development"],
+-                       "bundle_id": "com.example.myapp.dev"})
++                       "bundle_id": "com.example.myapp.dev", "profile_devices": ["PHONE-UDID", "TABLET-UDID"]})
+         environment = mock.patch.dict(os.environ, {
+             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "HOME": str(self.home),
+             "XDG_STATE_HOME": str(self.tmp / "state"), "IOS_SCENARIO": str(self.scenario_file),
+@@ -413,6 +429,49 @@ def test_two_connected_devices_fail_before_the_build_and_list_both(self) -> None
+         self.assertIn("Pat's iPad (TABLET-UDID, connected)", err)
+         self.assertEqual([], self.calls("xcodebuild"))
+ 
++    def test_a_build_for_a_device_is_built_for_that_device_and_any_other_build_for_any_device(self) -> None:
++        self.scenario({"devices": [PHONE, TABLET]})
++        self.push("feature", "first")
++
++        self.succeeds("build", "feature", "--iphone")
++        self.succeeds("build", "feature", "--no-install", "--device", "Pat's iPad")
++        self.succeeds("build", "feature", "--no-install")
++
++        self.assertEqual(["id=PHONE-UDID", "id=TABLET-UDID", ios.DEVICE_DESTINATION],
++                         [build[build.index("-destination") + 1] for build in self.builds()])
++
++    def test_a_device_newer_than_the_profile_gets_the_build_because_the_build_adds_it(self) -> None:
++        self.scenario({"profile_devices": []})
++        sha = self.push("feature", "first")
++
++        self.succeeds("build", "feature")
++
++        self.assertEqual([("PHONE-UDID", sha)], self.installed())
++
++    def test_a_kept_build_whose_profile_leaves_the_device_out_is_refused_with_the_build_that_adds_it(self) -> None:
++        self.scenario({"profile_devices": []})
++        sha = self.push("feature", "first")
++        self.succeeds("build", "feature", "--no-install")
++
++        code, _, err = self.project("install", "feature")
++
++        self.assertEqual(1, code)
++        self.assertIn("`project ios build feature --device PHONE-UDID`", err)
++        self.assertEqual([], [call for call in self.calls("xcrun") if "install" in call])
++        self.succeeds("build", "feature", "--device", "PHONE-UDID")
++        self.assertEqual([("PHONE-UDID", sha)], self.installed())
++
++    def test_a_device_the_build_for_it_could_not_add_is_refused_with_how_to_register_it(self) -> None:
++        self.scenario({"profile_devices": [], "registers": False})
++        self.push("feature", "first")
++
++        code, _, err = self.project("build", "feature")
++
++        self.assertEqual(1, code)
++        self.assertIn("was built for Pat's iPhone", err)
++        self.assertIn("Run the app on it once from Xcode", err)
++        self.assertEqual([], [call for call in self.calls("xcrun") if "install" in call])
++
+     def test_ipad_picks_the_connected_ipad_beside_a_connected_iphone(self) -> None:
+         self.scenario({"devices": [PHONE, TABLET]})
+         sha = self.push("feature", "first")
