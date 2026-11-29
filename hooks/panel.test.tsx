@@ -1203,7 +1203,8 @@ test('a press on a pull request’s number opens its drawer, and discuss puts it
   expect(await rowOf(ui, 'actions:x/y#7')).toEqual(['discuss:x/y#7 7 Discuss', 'dismiss:x/y#7 8 Dismiss'])
   const linksOf = async (key: string) => {
     const row = await ui.find({ key: `links:${key}` })
-    expect([row?.props.flexDirection, row?.props.columnGap]).toEqual(['row', 2])
+    // A row would wrap a terminal's plain `text (url)` links mid-URL, so each takes its own line.
+    expect([row?.props.flexDirection, row?.props.columnGap]).toEqual(['column', undefined])
     return ((row?.children ?? []) as unknown[]).flat().map(part => (part as Line).props?.key)
   }
   expect(await linksOf('x/y#7')).toEqual(['github:x/y#7', 'vercel:x/y#7', 'projector:x/y#7'])
@@ -1228,7 +1229,7 @@ test('a press on a pull request’s number opens its drawer, and discuss puts it
   await ui.press({ key: 'pr:x/y#7' })
   expect(await ui.find({ key: 'github:x/y#7' })).toBeUndefined()
 
-  // #1's description links no Projector summary, so its drawer's links line holds the GitHub link alone.
+  // #1's description links no Projector summary, so its drawer's links hold the GitHub link alone.
   await ui.press({ key: 'pr:o/r#1' })
   await clock.settle()
   expect(await linksOf('o/r#1')).toEqual(['github:o/r#1'])

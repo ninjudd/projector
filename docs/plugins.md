@@ -299,7 +299,9 @@ not subscribed to before.
    #258 findings grace Name the reviewed head in a rev… reviewing · passing 5m
         reviewer · sig-head · +84 −1 in 5 files · checks passing · reviewing
         7: Discuss  8: Dismiss
-        open in github  open in vercel  open in projector
+        open in github
+        open in vercel
+        open in projector
         - src/review.py 1 finding
           :412 · ada · P2 · The signature names the base, not the head
         + docs/cli.md 1 finding
@@ -464,8 +466,10 @@ default text color. The labels come last on the line, so a narrow terminal
 cuts them first. Below that come two actions, side by side on one line, on
 the digits `7` and `8`, as [Use the panel from the
 keyboard](#use-the-panel-from-the-keyboard) describes. The links to the
-pull request follow, side by side on the next line, and then the unresolved
-review threads, gathered under their files:
+pull request follow, one to a line, because a terminal that cannot draw
+hyperlinks, as on a remote machine, shows each link's URL after its text,
+and a row of them would wrap inside a URL the terminal could then no longer
+open. Then come the unresolved review threads, gathered under their files:
 
 - **Discuss** puts the pull request's number in the prompt at the
   cursor, as `#258`, or as `owner/repo#258` in lowercase when the panel

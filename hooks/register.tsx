@@ -2566,7 +2566,10 @@ export const register: Register = on => {
                   },
                 ],
           )}
-          <Box key={`links:${key}`} flexDirection="row" columnGap={2}>
+          {/* One link to a line, because a terminal without hyperlinks draws
+              each as its text then its URL, and a row of those wraps inside
+              a URL, which the terminal can then no longer open. */}
+          <Box key={`links:${key}`} flexDirection="column">
             <Markdown key={`github:${key}`} text={`[open in github](${pr.url})`} />
             {shownPreview?.drawer === key && shownPreview.url !== null && (
               <Markdown key={`vercel:${key}`} text={`[open in vercel](${shownPreview.url})`} />
