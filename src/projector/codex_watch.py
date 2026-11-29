@@ -612,6 +612,9 @@ def hook(root: Path, event: dict, now: float, ensure: Callable[[], object], *, r
             "systemMessage": "Projector: no Codex registration; start or resume a session with trusted hooks."}
     else:
         record = note(folder, now, transcript, unloaded=name == "SessionEnd")
+    if name in ("UserPromptSubmit", "Stop"):
+        with locked(folder):
+            write_json(folder / "recap-activity.json", {"working": name == "UserPromptSubmit", "at": now})
     if name == "SessionEnd":
         # An end that archived the conversation lapses a registered agent, and only a running daemon
         # deletes its relay refs.

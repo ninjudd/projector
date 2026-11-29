@@ -117,6 +117,7 @@ SETTINGS: dict[str, type] = {
     "watch.review_stall": int,
     "watch.fetch_default": bool,
     "panel.background": str,
+    "console.recaps.generate": bool,
     "agent.message_limit": int,
     "agent.auto_register": bool,
     "agent.key": str,

@@ -2922,7 +2922,7 @@ def run_console() -> int:
     from . import agent_console as console
     return console.main(wake=wake_codex_delivery,
                         ensure=lambda: watch.ensure_daemon(watch.state_root(), distribution_version(), newer_release,
-                                                           runtime_protocol=1))
+                                                           runtime_protocol=2))
 
 
 def listed_entries(session: Optional[str], everything: bool = False) -> tuple[Optional[str], list[dict]]:

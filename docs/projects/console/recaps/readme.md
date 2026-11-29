@@ -1,5 +1,5 @@
 ---
-status: ready
+status: completed
 priority: now
 ---
 
@@ -135,7 +135,7 @@ Recaps stay local and are not added to relay presence, Git, or the site.
 
 | Record | Fields and meaning |
 | --- | --- |
-| Recap | `schema_version: 1`, `source` (`claude-native` or `generated`), `revision`, `through_at`, `generated_at`, `summary`, and nullable `next_action`. `summary` is nonempty and at most 700 characters; `next_action` is at most 200 characters. Normalize imported native content into this shape. |
+| Recap | `schema_version: 1`, `session`, `backend`, `epoch`, `source` (`claude-native` or `generated`), `revision`, `through_at`, `generated_at`, `summary`, and nullable `next_action`. `summary` is nonempty and at most 700 characters; `next_action` is at most 200 characters. Normalize imported native content into this shape. |
 | Pending request | Native session and backend, requested revision, demand expiry, and enqueue time. Coalesce requests for the same session to the newest revision. Do not store conversation text in the queue. |
 | Attempt | Worker generation and lease, attempted revision, start time, retry time, and a bounded diagnostic. Keep it separate from the last successful recap so failure cannot erase the description. |
 
@@ -243,3 +243,49 @@ See [Claude session recaps](https://code.claude.com/docs/en/interactive-mode#ses
 and the [SDK session reader](https://github.com/anthropics/claude-agent-sdk-python/blob/main/src/claude_agent_sdk/_internal/sessions.py).
 This project covers local console descriptions. Cross-machine recap sync,
 new agent providers, and an upstream Codex persistence change are deferred.
+
+## 7. Outcome
+
+Shipped with this change. Home rows use native or generated recaps, then
+substantive user requests or registered summaries. Inbox controls stay in
+the panel. External rows and panels expose paged recap details through
+`p`; managed chats share those details without losing the prompt draft.
+
+The daemon coordinates demand leases, FIFO requests, attempt limits,
+failure backoff, and a detached worker. Publication checks the worker
+lease and source revision again under the session lock. A cold console
+cannot replace a newer shared cache while its history is still loading.
+Generation uses isolated native requests and adds no core dependency.
+Claude's internal `StructuredOutput` formatter is permitted; external
+tools remain unavailable. Codex confirms the supported runtime version
+and read-only permissions before a model turn starts.
+
+Native readers retain incremental cursors and at most eight bounded
+exchanges. Records larger than 8 MiB are skipped; unsupported or incomplete
+history does not trigger generation. Managed history uses completed
+execution outcomes and bounded event reads. A change of managed worker
+generation starts a conservative history epoch, so returning from native
+control cannot reuse a recap from an earlier owner. An older cached recap
+within the same owner remains valid beyond the eight-exchange input window.
+
+Validation covers every exercise in § 4 through `tests/test_recaps.py`,
+the console and runtime tests, and the two live probes in
+`tests/recap_smoke.py`. The focused Python run passes 488 tests. All 25 new
+behavior tests were observed failing across 23 deliberate regressions.
+Both plugin validations, all 270 hook tests, type checking, plan checks,
+and whitespace checks pass. The plugin validator retains its existing
+optional missing-icon warning.
+
+The disposable live probes complete in 5.5 seconds for Codex and
+3.3 seconds for Claude. Both produce valid recaps without changing the
+source conversation or persisting another native or Projector session.
+They use the installed native authentication and optional SDK; they install
+nothing and do not resume a source conversation.
+
+`tests/recap_performance.py` measures ten synthetic sessions, including a
+10 MiB transcript. One hundred idle passes open no history files, and each
+changed file stays within 262,144 bytes per metadata pass. During concurrent
+refreshes, the measured input-pair and footer latency is 0.479 ms at the
+95th percentile and 4.999 ms at the maximum. These are observations, not
+machine-independent timing assertions. The reading and generation paths
+remain outside drawing and input handling.
