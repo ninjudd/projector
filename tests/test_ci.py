@@ -31,6 +31,8 @@ class InitCiReviewTests(RepositoryTestCase):
                        check=True)
         self.enterContext(mock.patch.object(review, "run_gh", RulesetGitHub()))
         self.secrets: list[str] = []
+        # The organization secrets shared with the repository, or None when the account may not list them.
+        self.shared: list[str] | None = []
         self.gh_calls: list[tuple[str, ...]] = []
         self.enterContext(mock.patch.object(summary, "gh", side_effect=self.gh))
         self.enterContext(mock.patch.object(summary, "push_decision",
@@ -55,6 +57,10 @@ class InitCiReviewTests(RepositoryTestCase):
         self.gh_calls.append(args)
         if args[:2] == ("secret", "list"):
             return json.dumps([{"name": name} for name in self.secrets])
+        if args[:2] == ("api", "repos/acme/app/actions/organization-secrets"):
+            if self.shared is None:
+                raise summary.SummaryError("HTTP 403: Resource not accessible by integration")
+            return "".join(f"{name}\n" for name in self.shared)
         raise AssertionError(f"unexpected gh call: {args}")
 
     def init(self, *extra: str) -> tuple[int, str, str]:
@@ -127,6 +133,50 @@ class InitCiReviewTests(RepositoryTestCase):
         self.assertEqual([], self.set)
         self.assertIn("ANTHROPIC_API_KEY is set for the claude review", err)
         self.assertIn("both CODEX_AUTH_JSON and OPENAI_API_KEY are set, so the codex review refuses to start", err)
+
+    def test_an_organization_secret_shared_with_the_repository_counts_as_set(self) -> None:
+        # Catches an init that asks again for a credential the organization already shares, which sets a repository
+        # secret that the workflow then reads in place of the organization's, and an empty answer that hides it.
+        self.at_a_terminal()
+        self.shared = ["CLAUDE_CODE_OAUTH_TOKEN"]
+
+        code, _, err = self.init("--ci-review")
+
+        self.assertEqual(0, code, err)
+        self.assertEqual([], self.set)
+        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN is set for the claude review by the organization", err)
+
+    def test_a_repository_secret_that_hides_the_organizations_is_reported(self) -> None:
+        # Catches a repository copy, such as one an earlier init set, that silently overrides the organization's.
+        self.at_a_terminal()
+        self.secrets = self.shared = ["CLAUDE_CODE_OAUTH_TOKEN"]
+
+        _, _, err = self.init("--ci-review")
+
+        self.assertEqual([], self.set)
+        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN is set for acme/app and by its organization, and the workflow reads "
+                      "acme/app's; run `gh secret delete CLAUDE_CODE_OAUTH_TOKEN --repo acme/app` to use the "
+                      "organization's", err)
+        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN is set for the claude review\n", err)
+
+    def test_one_credential_in_the_repository_and_another_in_the_organization_are_two(self) -> None:
+        # Catches a check that counts only the repository's secrets, which would pass a job the action refuses.
+        self.at_a_terminal()
+        self.secrets, self.shared = ["ANTHROPIC_API_KEY"], ["CLAUDE_CODE_OAUTH_TOKEN"]
+
+        _, _, err = self.init("--ci-review")
+
+        self.assertIn("so the claude review refuses to start", err)
+
+    def test_a_secret_is_set_as_before_when_the_organizations_list_is_unreadable(self) -> None:
+        # Catches an init that stops, or skips the secret, for an account that may not list organization secrets.
+        self.at_a_terminal()
+        self.shared = None
+
+        code, _, err = self.init("--ci-review")
+
+        self.assertEqual(0, code, err)
+        self.assertEqual([(["gh", "secret", "set", "CLAUDE_CODE_OAUTH_TOKEN", "--repo", "acme/app"], None)], self.set)
 
     def test_an_agent_the_action_has_no_model_for_is_refused_before_anything_is_written(self) -> None:
         # Its job would stop before it reviewed anything, on every pull request.

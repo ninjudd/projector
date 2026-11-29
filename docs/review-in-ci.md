@@ -42,7 +42,12 @@ project: the claude review needs CLAUDE_CODE_OAUTH_TOKEN: run `claude setup-toke
 3. **Sets the credential secret** for each agent that has none. `gh`
    prompts for the value without showing it, so the value never passes
    through Projector or a command line. Without a terminal, `init` prints
-   the `gh secret set` command to run instead.
+   the `gh secret set` command to run instead. An organization secret
+   shared with the repository counts as set, so one token can serve every
+   repository in an organization. A workflow reads a repository secret in
+   place of an organization secret of the same name, so when both exist,
+   `init` warns that the repository's copy hides the organization's and
+   prints the `gh secret delete` command that removes it.
 4. **Says what the review depends on**: a Projector site, for summaries, and
    any `review.gate` step that a hosted runner cannot run.
 
