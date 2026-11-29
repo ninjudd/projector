@@ -1,0 +1,107 @@
+{
+ "version": 1,
+ "name": "EnterWorktree path guard",
+ "project": "",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 679,
+  "title": "Refuse EnterWorktree on a path that holds no checkout yet",
+  "head": "9a88ac140a50b71fadaab9484074ff547932e962",
+  "headRef": "enter-worktree-guard",
+  "base": "cbb0c46812e3423f994a37296efffc0ccf9048a2",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "Projector ships a Claude Code mod, the hooks module under <code>hooks/</code>, that can watch and answer the agent's tool calls. This pull request adds one guard to it, for <code>EnterWorktree</code>, the Claude Code tool that moves a session into a Git worktree.",
+   "<code>EnterWorktree</code> takes either a <code>name</code>, which creates a new worktree and enters it, or a <code>path</code>, which enters a worktree that already exists. When the <code>path</code> holds no checkout yet, Claude Code asks a person before it continues, and auto mode does not answer that question. This happens when an agent runs <code>git worktree add</code> and enters the new directory by <code>path</code> in the same batch of tool calls: the check runs before the directory exists. An unattended session then waits on a prompt that nobody answers.",
+   "The mod now refuses such a call at once. Its refusal tells the agent to create the worktree by <code>name</code> and then fetch and reset the new branch. Every other <code>EnterWorktree</code> call keeps the verdict Claude Code would give it anyway. The <code>implement</code> and <code>work</code> skills give the same advice up front, so an agent rarely meets the refusal, and <code>docs/plugins.md</code> describes the guard."
+  ],
+  "cards": [
+   {
+    "id": "terms",
+    "title": "Terms",
+    "html": "<ul class=\"tight\"><li><b><code>tool.check</code></b>: the mod event Claude Code raises before it runs a tool call, so a hook can allow, deny, or pass the call on with <code>next(e)</code>.</li><li><b>The engine</b>: Claude Code's own permission decision, which a hook gets by calling <code>next(e)</code>.</li><li><b>Checkout</b>: a directory with <code>.git</code> beneath it, a directory in the main checkout and a file in a linked worktree.</li></ul>"
+   },
+   {
+    "id": "review",
+    "title": "Review so far",
+    "html": "<ul class=\"tight\"><li>Projector's review of <code>9a88ac1</code> found no defects and signed the head off.</li><li>The hooks tests pass, 272 of 272, and the <code>check</code> job passed in CI.</li></ul>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "guard",
+   "title": "The EnterWorktree guard",
+   "kicker": "A tool.check hook that refuses entry into a path with no checkout",
+   "intro": [
+    "The guard is one <code>tool.check</code> hook in <code>hooks/register.tsx</code> and two small helpers in <code>hooks/parse.ts</code>. The hook reads the <code>path</code> the call names. When there is none, as for a call by <code>name</code>, or when <code>&lt;path&gt;/.git</code> exists, it passes the call on to the engine. Otherwise it denies the call with advice the model can follow.",
+    "The test checks the guard on all three kinds of call. A call into a missing path is denied with the advice, and a call into an existing checkout or by <code>name</code> keeps the engine's <code>allow</code>."
+   ],
+   "checks": [
+    {
+     "kind": "verify",
+     "text": "When <code>$.fs.exists</code> throws, as it does for a network path, Claude Code skips the hook and keeps the engine's verdict, so a failure in the guard never refuses an entry. A probe plugin run under <code>claude plugin test</code> showed this."
+    }
+   ],
+   "files": [
+    {
+     "path": "hooks/register.tsx",
+     "note": "Registers the <code>tool.check</code> hook for <code>EnterWorktree</code>.",
+     "checks": [
+      {
+       "kind": "context",
+       "text": "A relative <code>path</code> resolves against the session's working directory, the same directory <code>EnterWorktree</code> would resolve it from.",
+       "line": 1742
+      }
+     ]
+    },
+    {
+     "path": "hooks/parse.ts",
+     "note": "Adds <code>worktreePathOf</code>, which reads the call's <code>path</code>, and <code>unenterableWorktree</code>, the refusal text.",
+     "checks": [
+      {
+       "kind": "verify",
+       "text": "An empty <code>path</code> or one that is not a string reads as no path, so the hook leaves the call to the engine. <code>hooks/parse.test.ts</code> covers both cases.",
+       "line": 261
+      }
+     ]
+    },
+    {
+     "path": "hooks/panel.test.tsx",
+     "note": "Checks the denied, existing-checkout, and by-name cases against an engine that would allow each one."
+    },
+    {
+     "path": "hooks/parse.test.ts",
+     "note": "Checks what <code>worktreePathOf</code> returns for each shape of input."
+    }
+   ]
+  },
+  {
+   "id": "guidance",
+   "title": "Skill guidance and documentation",
+   "kicker": "The same advice, given before the agent meets the refusal",
+   "intro": [
+    "The <code>implement</code> skill now says to create a new branch's worktree with <code>EnterWorktree</code> and a <code>name</code>, then fetch and reset it as it already describes. The <code>work</code> skill, which runs sessions unattended, says the same, and adds that the agent should enter a worktree by <code>path</code> only once an earlier turn has created it. <code>docs/plugins.md</code> describes the guard for people running Projector."
+   ],
+   "checks": [
+    {
+     "kind": "context",
+     "text": "<code>fix-pr</code> still creates worktrees of existing branches with <code>git worktree add</code>. That still works, because its subagent enters the worktree by <code>path</code> in a later turn."
+    }
+   ],
+   "files": [
+    {
+     "path": "skills/implement/SKILL.md"
+    },
+    {
+     "path": "skills/work/SKILL.md"
+    },
+    {
+     "path": "docs/plugins.md"
+    }
+   ]
+  }
+ ]
+}

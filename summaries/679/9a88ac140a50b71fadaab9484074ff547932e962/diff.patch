@@ -1,0 +1,160 @@
+diff --git a/docs/plugins.md b/docs/plugins.md
+index 01e0b05c..3e92f90e 100644
+--- a/docs/plugins.md
++++ b/docs/plugins.md
+@@ -125,6 +125,13 @@ reviewer would want to know about, and each item waiting in your inbox.
+ Every other rule still holds: it opens pull requests and never merges them,
+ and it asks before an action that is hard to undo.
+ 
++A permission prompt left open stops such a session until you come back. In
++Claude Code, entering a worktree by a `path` that holds no checkout yet
++raises one, as happens when the agent creates the worktree with
++`git worktree add` in the same step. Projector's mod refuses that
++`EnterWorktree` call at once and tells the agent to create the worktree by
++`name` instead, so the session keeps going without the prompt.
++
+ When you are done with a session, run `/projector:cleanup` before you shut
+ it down. It checks each thing you asked the session for against evidence
+ that it was delivered, such as a pull request URL, and looks for work left
+diff --git a/hooks/panel.test.tsx b/hooks/panel.test.tsx
+index cdfb5785..4d1b0fac 100644
+--- a/hooks/panel.test.tsx
++++ b/hooks/panel.test.tsx
+@@ -6185,6 +6185,23 @@ test('passes the output of a push, a new pull request, or a stack command to pro
+   await ui.unmount()
+ })
+ 
++test('refuses EnterWorktree on a path that holds no checkout, and leaves every other entry to the engine', async ($, on) => {
++  const CHECKOUT = '/w/.claude/worktrees/made'
++  on('fs.exists', ($, e) => ({ value: e.path === `${CHECKOUT}/.git` }))
++  on('tool.check', { tool: 'EnterWorktree' }, () => ({ decision: 'allow' as const }))
++  const check = (input: Record<string, string>) => $.tool.check({ tool: 'EnterWorktree', input })
++
++  // Claude Code asks a person about a path that does not exist yet, as when the `git worktree add` sent beside
++  // the call was refused, and nobody may be there to answer.
++  const missing = await check({ path: '/w/.claude/worktrees/unmade' })
++  expect(missing.decision).toBe('deny')
++  expect(missing.reason).toContain('/w/.claude/worktrees/unmade holds no checkout yet')
++  expect(missing.reason).toContain('EnterWorktree `name`')
++
++  expect((await check({ path: CHECKOUT })).decision).toBe('allow')
++  expect((await check({ name: 'fresh' })).decision).toBe('allow')
++})
++
+ test('a new subscription shows a panel you hid, and one the panel knew keeps it hidden', async ($, on) => {
+   const session = watchWorld(on, {
+     files: {
+diff --git a/hooks/parse.test.ts b/hooks/parse.test.ts
+index b81ad40e..d3ec7c43 100644
+--- a/hooks/parse.test.ts
++++ b/hooks/parse.test.ts
+@@ -9,6 +9,7 @@ import {
+   parseSubscriptions,
+   subscribedOf,
+   watchRootOf,
++  worktreePathOf,
+ } from './parse'
+ 
+ const VARIABLES: Record<string, string> = { HOME: '/home/ada' }
+@@ -533,3 +534,13 @@ describe('the daemon’s files', () => {
+     })
+   })
+ })
++
++describe('EnterWorktree', () => {
++  test('reads the path a call enters, and none from a call that creates a worktree by name', () => {
++    expect(worktreePathOf({ path: '/w/.claude/worktrees/made' })).toBe('/w/.claude/worktrees/made')
++    expect(worktreePathOf({ name: 'fresh' })).toBeUndefined()
++    expect(worktreePathOf({ path: '' })).toBeUndefined()
++    expect(worktreePathOf({ path: 7 })).toBeUndefined()
++    expect(worktreePathOf(undefined)).toBeUndefined()
++  })
++})
+diff --git a/hooks/parse.ts b/hooks/parse.ts
+index 4570e1f9..7fb6cbb5 100644
+--- a/hooks/parse.ts
++++ b/hooks/parse.ts
+@@ -255,3 +255,15 @@ export function watchRootOf(env: Env): string | undefined {
+ 
+ /** The daemon's last result for a pull request, which it files under the repository's name in lowercase. */
+ export const cachePathOf = (root: string, pr: TrackedPr) => `${root}/cache/${pr.repo}/pulls/${pr.number}.json`
++
++/** The `path` an `EnterWorktree` call names, or undefined when it creates a worktree by `name` instead. */
++export function worktreePathOf(input: unknown): string | undefined {
++  return isRecord(input) && typeof input.path === 'string' && input.path !== '' ? input.path : undefined
++}
++
++/** What the model reads when `EnterWorktree` names a `path` that holds no checkout yet. */
++export const unenterableWorktree = (path: string) =>
++  `${path} holds no checkout yet, so entering it would wait on a permission prompt that an unattended session ` +
++  'has nobody to answer. Create the worktree with EnterWorktree `name` instead, after ExitWorktree `keep` when ' +
++  'the session is already in one, then run `git fetch origin` and reset the empty branch onto the fetched ' +
++  'default branch. Enter a worktree by `path` only once an earlier turn has created it.'
+diff --git a/hooks/register.tsx b/hooks/register.tsx
+index e086eac9..44b5d4a8 100644
+--- a/hooks/register.tsx
++++ b/hooks/register.tsx
+@@ -33,6 +33,8 @@ import {
+   type Subscribed,
+   type SubscriptionRole,
+   type TrackedPr,
++  unenterableWorktree,
++  worktreePathOf,
+ } from './parse'
+ import {
+   ASK_DESCRIPTION,
+@@ -1732,6 +1734,15 @@ export const register: Register = on => {
+     return ran
+   }).catch(($, e, next) => next(e))
+ 
++  // Claude Code puts an EnterWorktree whose `path` holds no checkout to a
++  // person, and the mode never settles that ask, so an unattended session
++  // waits on it. Refusing at once hands the model the way that needs no one.
++  on('tool.check', { tool: 'EnterWorktree' }, async ($, e, next) => {
++    const path = worktreePathOf(e.input)
++    if (path === undefined || (await $.fs.exists(`${path}/.git`))) return next(e)
++    return { decision: 'deny', reason: unenterableWorktree(path) }
++  })
++
+   on('prompt.submit', async ($, e, next) => {
+     // A prompt sent from the terminal means the prompt has the keyboard, even
+     // when no keystroke edited it since Esc, as with one a drawer filled.
+diff --git a/skills/implement/SKILL.md b/skills/implement/SKILL.md
+index 042a0eaa..1223fa20 100644
+--- a/skills/implement/SKILL.md
++++ b/skills/implement/SKILL.md
+@@ -61,6 +61,14 @@ check that `git merge-base HEAD origin/<default branch>` prints the fetched
+ tip, as `git rev-parse origin/<default branch>` does. While the new branch
+ holds nothing, start it again from that tip when it is behind.
+ 
++In Claude Code, make the worktree for a new branch with `EnterWorktree` and
++a `name`, then fetch and reset it as above, rather than with
++`git worktree add`. Claude Code asks a person before it enters a `path`
++that holds no checkout yet, which happens when the command that creates it
++runs in the same batch or is refused, and an unattended session waits on
++that prompt. Projector's hooks refuse such an entry with this advice, so
++enter a worktree by `path` only once an earlier turn has created it.
++
+ Apply the review method's passes to your own change before a review does;
+ `../review-pr/method.md` § 3 describes them, and three apply to nearly every
+ change:
+diff --git a/skills/work/SKILL.md b/skills/work/SKILL.md
+index a5eb6e8a..6f8d15a7 100644
+--- a/skills/work/SKILL.md
++++ b/skills/work/SKILL.md
+@@ -157,6 +157,15 @@ depends on two open stacks. Before you start pieces side by side, check
+ which files each changes and which depend on which, so that pieces that
+ overlap go in one stack from the start.
+ 
++A permission prompt stops the work as surely as a question and gets no
++answer while the user is away, so take the route that raises none. In
++Claude Code, start each new worktree with `EnterWorktree` and a `name`,
++after `ExitWorktree` with `keep` when the session is already in one, and
++then fetch and reset the empty branch, as `../implement/SKILL.md`
++describes. Enter a worktree by `path` only once an earlier turn has
++created it, never in the same batch as the command that creates it,
++because Claude Code asks a person about a path that holds no checkout.
++
+ Questions do not stop the work. Post each call you want the user to
+ confirm with `ask` as you make it, with what you built on it, and keep
+ going, as [Decide what you can](#decide-what-you-can) describes. In the
