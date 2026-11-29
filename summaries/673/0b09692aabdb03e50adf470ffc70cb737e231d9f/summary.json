@@ -1,0 +1,106 @@
+{
+ "version": 1,
+ "name": "iOS device-specific builds",
+ "project": "ios",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 673,
+  "title": "Build iOS apps for the device they install on",
+  "head": "0b09692aabdb03e50adf470ffc70cb737e231d9f",
+  "headRef": "ios-build-for-device",
+  "base": "e12de5af972deeced5ced01c2d80a344dbea7263",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "<code>project ios</code> builds a branch or a pull request of a repository's iOS app and installs it on a paired iPhone or iPad. To install on a device, the app must be signed with a <b>provisioning profile</b>, a file from Apple that lists the device UDIDs the app may run on. Xcode's automatic signing keeps that profile up to date, but only adds a device when a build names it.",
+   "Before this change, every device build used the destination <code>generic/platform=iOS</code>, which names no device. For a device added to the team after the profile was made, the build succeeded and the install failed with only <code>ApplicationVerificationFailed</code>.",
+   "<ol><li><b>Build for the device.</b> <code>build</code> now passes <code>-destination id=&lt;udid&gt;</code> for the device it installs on, and with <code>--no-install</code> for the device a device option names. Only <code>--no-install</code> with no device option still builds for any device.</li><li><b>Check the profile before installing.</b> Before an install, the app's <code>embedded.mobileprovision</code> is decoded with <code>security cms -D</code>. An install whose profile leaves the device out is refused with the command that fixes it.</li><li><b>Teach the device-test flow.</b> The <code>implement</code> skill now lists devices first and builds with <code>--device &lt;udid&gt;</code>.</li></ol>"
+  ],
+  "cards": [
+   {
+    "id": "review",
+    "title": "Review so far",
+    "html": "<ul class=\"tight\"><li>One open finding: the iOS paragraph in <code>src/projector/templates/agents-block.md</code>, which <code>project init</code> writes into each iOS repository's agent instructions, still says to build device tests with <code>--no-install</code> and no device.</li><li>The gate passed, including the <code>check</code> job in CI.</li></ul>"
+   },
+   {
+    "id": "terms",
+    "title": "Terms",
+    "html": "<ul class=\"tight\"><li><b>UDID</b>: a device's hardware identifier, from <code>devicectl</code>'s <code>hardwareProperties.udid</code>.</li><li><b>Kept build</b>: the copy of a target's app that <code>build</code> saves, which <code>install</code> puts on a device again.</li><li><b>Destination</b>: what <code>xcodebuild -destination</code> builds for.</li></ul>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "core",
+   "title": "Building for the device and checking the profile",
+   "kicker": "How <code>build</code> picks a destination, and the check before every install",
+   "intro": [
+    "<code>build</code> now resolves a device whenever it installs or a device option is given, and uses that device's UDID as the build destination. Each kept build records the UDID it was built for, so a later refusal can tell a build that never named the device from one where Xcode could not add it.",
+    "<code>install_on</code>, which both <code>build</code> and <code>install</code> call, reads the app's provisioning profile first. A profile with <code>ProvisionsAllDevices</code>, or an app with no embedded profile, installs as before."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "src/projector/ios.py",
+     "note": "The destination choice in <code>build</code>, the device in the kept-build record, and the new <code>provisioned</code> and <code>left_out</code> helpers.",
+     "checks": [
+      {
+       "kind": "verify",
+       "text": "<code>Device.udid</code> is <code>hardwareProperties.udid</code>, the hardware UDID that both <code>xcodebuild -destination id=</code> and a profile's <code>ProvisionedDevices</code> use; checked in <code>paired_devices</code>.",
+       "line": 535
+      },
+      {
+       "kind": "context",
+       "text": "<code>--no-install</code> with a device option now needs that device to be reachable, because <code>target_device</code> runs before the build. <code>--mac</code> still returns no device, so it keeps the Designed for iPad destination.",
+       "line": 813
+      }
+     ]
+    },
+    {
+     "path": "src/projector/cli.py",
+     "note": "The <code>--no-install</code> help now says which device the build is for."
+    }
+   ]
+  },
+  {
+   "id": "tests",
+   "title": "Tests",
+   "kicker": "Stand-ins for Xcode that model automatic signing",
+   "intro": [
+    "The stand-in <code>xcodebuild</code> adds a device to the profile when the destination names it, and writes the profile into the app. The stand-in <code>devicectl</code> install fails with <code>ApplicationVerificationFailed</code> when the profile lacks the device, and a stand-in <code>security</code> prints the profile."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "tests/test_ios.py"
+    }
+   ]
+  },
+  {
+   "id": "docs",
+   "title": "Documentation and the device-test flow",
+   "kicker": "What <code>docs/cli.md</code> and the <code>implement</code> skill now say",
+   "intro": [
+    "The <code>implement</code> skill's device-test steps now run <code>project ios devices --json</code> before the build, and add <code>--device &lt;udid&gt;</code> when a device is installable, so the install in the request's start action gets a profile that includes the device."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "skills/implement/SKILL.md",
+     "note": "Steps 2 and 3 swap, and the build names the device.",
+     "checks": [
+      {
+       "kind": "flag",
+       "text": "The iOS paragraph in <code>src/projector/templates/agents-block.md</code>, which <code>project init</code> writes into each iOS repository's agent instructions, still says to run <code>project ios build &lt;number&gt; --no-install</code> with no device before posting the request. An agent that follows it makes a build the new check refuses at the start action's install.",
+       "line": 266
+      }
+     ]
+    },
+    {
+     "path": "docs/cli.md"
+    }
+   ]
+  }
+ ]
+}
