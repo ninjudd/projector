@@ -17,8 +17,11 @@ name: Projector clean label
 # the status again after it removes the label, and gives a head signed off by
 # then its label back. A push while it gives the label back starts a job whose
 # event lists no label, so the step reads the head once more, and when the head
-# moved, takes the label off again unless the new head is signed off too. The
-# step names the label as the pull request spells it, whatever its case.
+# moved it removes the label and checks the new head the same way. It stops
+# only with the label off a head no review has signed off, where a later review
+# adds the label itself, or with the label on a head that has not moved since,
+# where a later push starts a job of its own. The step names the label as the
+# pull request spells it, whatever its case.
 on:
   pull_request_target:
     types: [synchronize]
@@ -46,23 +49,22 @@ jobs:
             echo "kept $name on #$PR, because a review signed off its head ${sha:0:7}"
             exit 0
           fi
-          gh pr edit "$PR" --repo "$REPO" --remove-label "$name"
-          sha=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
-          state=$(status "$sha")
-          if [ "$state" = success ]; then
-            gh pr edit "$PR" --repo "$REPO" --add-label "$name"
-            now=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
-            if [ "$now" != "$sha" ]; then
-              if [ "$(status "$now")" = success ]; then
-                echo "kept $name on #$PR, because a review signed off ${now:0:7}, which was pushed while the step gave it back to ${sha:0:7}"
-                exit 0
-              fi
-              gh pr edit "$PR" --repo "$REPO" --remove-label "$name"
-              echo "took $name off #$PR again, because ${now:0:7} was pushed while the step gave it back to ${sha:0:7}"
+          while :; do
+            gh pr edit "$PR" --repo "$REPO" --remove-label "$name"
+            sha=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
+            state=$(status "$sha")
+            if [ "$state" != success ]; then
+              echo "took $name off #$PR, because no review has signed off its head ${sha:0:7}"
               exit 0
             fi
-            echo "gave $name back to #$PR, because a review signed off its head ${sha:0:7} while the step removed it"
-          fi
+            gh pr edit "$PR" --repo "$REPO" --add-label "$name"
+            now=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
+            if [ "$now" = "$sha" ]; then
+              echo "gave $name back to #$PR, because a review signed off its head ${sha:0:7} while the step removed it"
+              exit 0
+            fi
+            echo "${now:0:7} was pushed to #$PR while the step gave $name back to ${sha:0:7}, so the step checks the new head"
+          done
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}

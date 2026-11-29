@@ -2041,10 +2041,12 @@ jobs:
 # A stand-in for `gh` on the clean workflow's PATH. It answers `gh api <path> --jq <program>` from the JSON
 # $ANSWERS holds for the path, through the real `jq`, as `gh` prints a `--jq` result. A path holds a list of
 # answers, one for each read in turn, and the last answers every read after it. It fails on a path it has no
-# answer for, and records every other command in $CALLS.
+# answer for, and records every command, in order, in $CALLS.
 STUB_GH = """#!/usr/bin/env python3
 import json, os, subprocess, sys
 args = sys.argv[1:]
+with open(os.environ["CALLS"], "a") as calls:
+    calls.write(json.dumps(args) + "\\n")
 if args[:1] == ["api"]:
     answers = json.loads(open(os.environ["ANSWERS"]).read())
     if args[1] not in answers:
@@ -2057,8 +2059,6 @@ if args[:1] == ["api"]:
     answer = answers[args[1]][min(at, len(answers[args[1]]) - 1)]
     sys.exit(subprocess.run(["jq", "-r", args[args.index("--jq") + 1]], input=json.dumps(answer),
                             text=True).returncode)
-with open(os.environ["CALLS"], "a") as calls:
-    calls.write(json.dumps(args) + "\\n")
 """
 
 
@@ -2074,11 +2074,12 @@ class CleanWorkflowStepTests(unittest.TestCase):
         return "\n".join(line[10:] for line in lines[start:end]) + "\n"
 
     def run_step(self, labels: list[str], *reads: list[dict], heads: tuple[str, ...] = (HEAD,),
-                 signed: tuple[str, ...] = ()) -> tuple[int, str, list[list[str]]]:
+                 statuses: dict[str, list[list[dict]]] | None = None) -> tuple[int, str, list[list[str]]]:
         """Run the step on a pull request carrying `labels`, whose head's statuses each read in turn gives as
         `reads`, the last for every read after it; with no `reads`, reading the status fails. Each read of the
-        pull request gives the next of `heads` as its head, the last for every read after it, and each head in
-        `signed` other than `HEAD` has a `success` status."""
+        pull request gives the next of `heads` as its head, the last for every read after it. Each read of a head
+        other than `HEAD` gives the next of its `statuses` the same way, and a head missing from `statuses` has
+        none. Gives the `gh` commands other than reads, and keeps every command, reads included, in `self.log`."""
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         gh = folder / "bin" / "gh"
         gh.parent.mkdir()
@@ -2090,16 +2091,18 @@ class CleanWorkflowStepTests(unittest.TestCase):
             answers[f"repos/acme/app/commits/{self.HEAD}/status?per_page=100"] = [{"statuses": r} for r in reads]
         for sha in heads:
             if sha != self.HEAD:
-                statuses = [self.status("success")] if sha in signed else []
-                answers[f"repos/acme/app/commits/{sha}/status?per_page=100"] = [{"statuses": statuses}]
+                answers[f"repos/acme/app/commits/{sha}/status?per_page=100"] = [
+                    {"statuses": s} for s in (statuses or {}).get(sha, [[]])]
         (folder / "answers.json").write_text(json.dumps(answers))
         env = {**os.environ, "PATH": f"{gh.parent}{os.pathsep}{os.environ['PATH']}", "PR": "7", "REPO": "acme/app",
                "ANSWERS": str(folder / "answers.json"), "CALLS": str(folder / "calls")}
-        # GitHub runs a step's script with `bash -e`.
-        done = subprocess.run(["bash", "-e", "-c", self.script()], env=env, capture_output=True, text=True)
+        # GitHub runs a step's script with `bash -e`. The step loops while the head moves, so a step that never
+        # stops fails the test instead of hanging it.
+        done = subprocess.run(["bash", "-e", "-c", self.script()], env=env, capture_output=True, text=True,
+                              timeout=30)
         calls = folder / "calls"
-        recorded = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
-        return done.returncode, done.stdout + done.stderr, recorded
+        self.log = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+        return done.returncode, done.stdout + done.stderr, [call for call in self.log if call[0] != "api"]
 
     def status(self, state: str, context: str = review.REVIEW_CONTEXT) -> dict:
         return {"context": context, "state": state}
@@ -2139,25 +2142,43 @@ class CleanWorkflowStepTests(unittest.TestCase):
 
         self.assertEqual((0, [self.edit("--remove-label", "Clean")]), (code, calls), out)
 
-    def test_takes_the_label_off_again_when_a_push_lands_while_the_step_gives_it_back(self) -> None:
-        # The push after the second read starts a job whose event lists no label, so that job skips.
+    # In the three tests below, a review signs the head off while the step removes the label, and a push lands
+    # while the step gives it back. That push's job skips, because its event lists no label, so this step
+    # checks the pushed head itself.
+
+    def test_takes_the_label_off_a_head_pushed_while_the_step_gives_it_back(self) -> None:
         signed, pushed = "c" * 40, "d" * 40
-        code, out, calls = self.run_step(["Clean"], [], heads=(self.HEAD, signed, pushed), signed=(signed,))
+        success = [[self.status("success")]]
+        code, out, calls = self.run_step(["Clean"], [], heads=(self.HEAD, signed, pushed), statuses={signed: success})
 
         self.assertEqual((0, [self.edit("--remove-label", "Clean"), self.edit("--add-label", "Clean"),
                               self.edit("--remove-label", "Clean")]), (code, calls), out)
-        self.assertIn(f"took Clean off #7 again, because {pushed[:7]} was pushed while the step gave it back to "
-                      f"{signed[:7]}", out)
+        self.assertIn(f"{pushed[:7]} was pushed to #7 while the step gave Clean back to {signed[:7]}, so the step "
+                      "checks the new head", out)
+        self.assertIn(f"took Clean off #7, because no review has signed off its head {pushed[:7]}", out)
 
-    def test_keeps_the_label_when_the_head_pushed_while_the_step_gives_it_back_is_signed_off_too(self) -> None:
-        # A review of the pushed head can finish before the step reads it, and the push's own job skips.
+    def test_gives_the_label_back_to_a_signed_off_head_pushed_while_the_step_gives_it_back(self) -> None:
         signed, pushed = "c" * 40, "d" * 40
-        code, out, calls = self.run_step(["Clean"], [], heads=(self.HEAD, signed, pushed), signed=(signed, pushed))
+        success = [[self.status("success")]]
+        code, out, calls = self.run_step(["Clean"], [], heads=(self.HEAD, signed, pushed),
+                                         statuses={signed: success, pushed: success})
 
-        self.assertEqual((0, [self.edit("--remove-label", "Clean"), self.edit("--add-label", "Clean")]),
+        self.assertEqual((0, [self.edit("--remove-label", "Clean"), self.edit("--add-label", "Clean")] * 2),
                          (code, calls), out)
-        self.assertIn(f"kept Clean on #7, because a review signed off {pushed[:7]}, which was pushed while the "
-                      f"step gave it back to {signed[:7]}", out)
+        self.assertIn(f"gave Clean back to #7, because a review signed off its head {pushed[:7]} while the step "
+                      "removed it", out)
+
+    def test_edits_nothing_after_it_reads_a_pushed_head_a_review_signs_off_later(self) -> None:
+        # The step reads the pushed head as pending, and the review then posts `success` and adds the label
+        # itself. An edit after that read could take away the label the review added.
+        signed, pushed = "c" * 40, "d" * 40
+        code, out, calls = self.run_step(["Clean"], [], heads=(self.HEAD, signed, pushed),
+                                         statuses={signed: [[self.status("success")]],
+                                                   pushed: [[self.status("pending")], [self.status("success")]]})
+
+        self.assertEqual((0, [self.edit("--remove-label", "Clean"), self.edit("--add-label", "Clean"),
+                              self.edit("--remove-label", "Clean")]), (code, calls), out)
+        self.assertEqual(["api", f"repos/acme/app/commits/{pushed}/status?per_page=100"], self.log[-1][:2], out)
 
     def test_does_nothing_once_the_label_is_gone(self) -> None:
         code, out, calls = self.run_step(["bug"])
