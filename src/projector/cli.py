@@ -423,6 +423,11 @@ def current_install(script: Path, environment: dict[str, str], targets: list[str
     gh-stack plugin, and for the `all` target installs or upgrades
     `gh stack`, so a row naming any of these means the install still has
     work to do.
+
+    A host that is not installed matches nothing. The installer fails a
+    target that names it, so only a host whose plugin matches the release
+    counts as current: every host a single target names, and at least one
+    for `all`, whose install skips a missing host and fails when both are.
     """
 
     target = targets[0] if targets else "all"
@@ -432,6 +437,10 @@ def current_install(script: Path, environment: dict[str, str], targets: list[str
     rows = installer_status(script, environment)
     release = release_name(tag)
     if rows is None or compare_release(rows, scopes, release).rows[0][0] != "verified":
+        return None
+    hosts = scopes - {"cli"}
+    current_hosts = {row_scope(name, text) for name, text in rows if name == "plugin-current"} & hosts
+    if hosts and (not current_hosts if target == "all" else current_hosts != hosts):
         return None
     for name, text in rows:
         if name in HOST_INSTALL_ROWS and row_scope(name, text) in scopes:

@@ -1369,6 +1369,13 @@ Matching versions are not always enough. `upgrade` still installs when
 For the `all` target, it also installs on a `stack-absent` or `stack-stale`
 row, because that target installs `gh stack`.
 
+A host that is not installed matches nothing. When you name a host,
+`upgrade` skips the install only while that host's plugin matches the
+release, so `project upgrade codex` without Codex runs the installer, which
+fails because Codex is not installed. The `all` target skips a missing host,
+so it needs one host whose plugin matches, and runs the installer when
+neither host is installed.
+
 Pass `--force` to install anyway, for example to repair an install whose
 versions match but whose files do not. A checkout install is never skipped.
 

@@ -3250,6 +3250,24 @@ class UpgradeCheckTests(unittest.TestCase):
         code, rows = self.upgrade("codex", force=False)
         self.assertEqual((0, "current"), (code, rows[0].split()[0]))
 
+    def test_an_upgrade_of_a_host_that_is_not_installed_fails_as_the_installer_does(self) -> None:
+        # The bug: a host that is not installed matched the release, so an
+        # upgrade of it printed `current` and succeeded.
+        self.current_release()
+        os.environ["PROJECTOR_CODEX_COMMAND"] = str(self.root / "no-codex")
+
+        code, rows = self.upgrade("codex", force=False)
+
+        self.assertEqual((69, []), (code, rows))
+
+        # The `all` target skips a missing host, so the other one matching is enough.
+        code, rows = self.upgrade("all", force=False)
+        self.assertEqual((0, "current"), (code, rows[0].split()[0]))
+
+        os.environ["PROJECTOR_CLAUDE_COMMAND"] = str(self.root / "no-claude")
+        code, rows = self.upgrade("all", force=False)
+        self.assertEqual((69, []), (code, rows))
+
     def test_a_cli_behind_the_release_fails_the_upgrade_and_names_the_fix(self) -> None:
         # The bug: an install that left the previous release's CLI printed success.
         self.newest_release(gh="v0.9.0")
