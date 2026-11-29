@@ -419,8 +419,8 @@ def current_install(script: Path, environment: dict[str, str], targets: list[str
 
     It reads the same `status` as `check_release`, before the install
     instead of after it. Matching versions are not enough: the installer
-    also moves a host's marketplace off a checkout, adds Claude Code's
-    gh-stack plugin, and for the `all` target installs or upgrades
+    also moves a host's marketplace off a checkout, adds a host's gh-stack
+    plugin, and for the `all` target installs or upgrades
     `gh stack`, so a row naming any of these means the install still has
     work to do.
 

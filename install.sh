@@ -595,19 +595,20 @@ report_codex_hooks() {
   fi
 }
 
-# Projector fails to load in Claude Code without the gh-stack plugin, and an
-# install that cannot add it warns rather than fails, so its absence beside an
-# installed Projector is something to fix.
-report_claude_gh_stack() {
-  local installed
-  command -v "$CLAUDE_COMMAND" >/dev/null 2>&1 || return 0
-  host_runs "$CLAUDE_COMMAND" || return 0
-  [ -n "$(host_plugin_version claude)" ] || return 0
-  installed="$(host_plugin_version claude gh-stack@projector)"
+# Projector fails to load in Claude Code without the gh-stack plugin, and
+# Codex gets GitHub's gh-stack skill only from it. An install that cannot add
+# it warns rather than fails, so its absence beside an installed Projector is
+# something to fix.
+report_host_gh_stack() {
+  local host="$1" command="$2" why="$3" installed
+  command -v "$command" >/dev/null 2>&1 || return 0
+  host_runs "$command" || return 0
+  [ -n "$(host_plugin_version "$host")" ] || return 0
+  installed="$(host_plugin_version "$host" gh-stack@projector)"
   if [ -z "$installed" ]; then
-    warn_row "deps-absent" "claude gh-stack@projector, which Projector needs to load -- run $(rerun claude)"
+    warn_row "deps-absent" "$host gh-stack@projector, $why -- run $(rerun "$host")"
   else
-    printf '%-14s %s\n' "deps" "claude gh-stack@projector $installed"
+    printf '%-14s %s\n' "deps" "$host gh-stack@projector $installed"
   fi
 }
 
@@ -693,7 +694,8 @@ show_status() {
   report_cli
   report_plugin claude "$CLAUDE_COMMAND"
   report_plugin codex "$CODEX_COMMAND"
-  report_claude_gh_stack
+  report_host_gh_stack claude "$CLAUDE_COMMAND" "which Projector needs to load"
+  report_host_gh_stack codex "$CODEX_COMMAND" "which holds GitHub's gh-stack skill"
   report_codex_hooks
   report_gh_stack
 

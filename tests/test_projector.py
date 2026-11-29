@@ -3121,7 +3121,7 @@ class UpgradeCheckTests(unittest.TestCase):
         })
 
     def left(self, *, release: str | None, cli_version: str, plugins: str, hooks: bool = True,
-             claude_gh_stack: bool = True) -> None:
+             claude_gh_stack: bool = True, codex_gh_stack: bool = True) -> None:
         """The release's version, and what the install leaves: the CLI's version and each host's plugins."""
 
         if release:
@@ -3134,6 +3134,8 @@ class UpgradeCheckTests(unittest.TestCase):
         codex = [{"pluginId": "projector@projector", "version": plugins}]
         if hooks:
             codex.append({"pluginId": "projector-hooks@projector", "version": "1.0.0"})
+        if codex_gh_stack:
+            codex.append({"pluginId": "gh-stack@projector", "version": "0.2.1"})
         (self.state / "codex.json").write_text(json.dumps({"installed": codex}))
 
     def upgrade(self, *targets: str, force: bool = True) -> tuple[int, list[str]]:
@@ -3246,9 +3248,14 @@ class UpgradeCheckTests(unittest.TestCase):
         self.assertEqual((0, ["verified"]), (code, [row.split()[0] for row in rows]))
         self.assertIn("plugin install gh-stack@projector --scope user", self.host_commands())
 
-        # Codex has no gh-stack dependency, so its target still has nothing to do.
+        # Codex's gh-stack plugin is installed, so its target still has nothing to do.
         code, rows = self.upgrade("codex", force=False)
         self.assertEqual((0, "current"), (code, rows[0].split()[0]))
+
+        # Codex gets GitHub's gh-stack skill only from that plugin, so its absence is installed too.
+        self.left(release="0.9.0", cli_version="0.9.0", plugins="0.9.0", codex_gh_stack=False)
+        code, rows = self.upgrade("codex", force=False)
+        self.assertEqual((0, ["verified"]), (code, [row.split()[0] for row in rows]))
 
     def test_an_upgrade_of_a_host_that_is_not_installed_fails_as_the_installer_does(self) -> None:
         # The bug: a host that is not installed matched the release, so an

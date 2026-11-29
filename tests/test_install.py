@@ -704,6 +704,25 @@ class InstallTests(unittest.TestCase):
         self.assertIn("deps           claude gh-stack@projector 0.2.1", result.stdout)
         self.assertNotIn("deps-absent", result.stdout)
 
+    def test_status_reports_codexs_gh_stack_plugin_beside_projector(self) -> None:
+        # Codex gets GitHub's gh-stack skill only from this plugin, which the
+        # installer adds with a warning when it cannot.
+        self.host_has("codex", marketplace="git", version="0.2.0", source="ninjudd/projector")
+
+        result = self.install("status")
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("deps-absent    ⚠️  codex gh-stack@projector, which holds GitHub's gh-stack skill "
+                      "-- run ./install.sh codex", result.stdout)
+
+        (self.state / "codex-plugins.json").write_text(json.dumps({"installed": [
+            {"pluginId": "projector@projector", "version": "0.2.0"},
+            {"pluginId": "gh-stack@projector", "version": "0.2.1"}]}))
+        result = self.install("status")
+
+        self.assertIn("deps           codex gh-stack@projector 0.2.1", result.stdout)
+        self.assertNotIn("deps-absent", result.stdout)
+
     def test_status_says_nothing_of_gh_stack_without_projector(self) -> None:
         result = self.install("status")
 

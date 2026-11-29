@@ -1364,7 +1364,8 @@ Matching versions are not always enough. `upgrade` still installs when
 - **`from-checkout`**, because the install moves that marketplace to the
   repository.
 - **`deps-absent`**, because the install adds the `gh-stack` plugin that
-  Projector needs to load in Claude Code.
+  Projector needs to load in Claude Code, and that holds GitHub's
+  `gh-stack` skill in Codex.
 
 For the `all` target, it also installs on a `stack-absent` or `stack-stale`
 row, because that target installs `gh stack`.
