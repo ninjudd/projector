@@ -104,7 +104,7 @@ class Transcript:
         self.pending: list[dict] = []
         self.turn = ""
         self.valid = self.backend != "codex"
-        self.messages: set[str] = set()
+        self.parents: set[str] = set()
         self.last_message = ""
 
     def update_epoch(self) -> None:
@@ -164,14 +164,15 @@ class Transcript:
             content = message.get("content", [])
             text = content if isinstance(content, str) else "\n".join(
                 block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text")
-            if kind == "user" and record.get("isMeta"):
-                return
-            if kind == "user" and injected(text):
-                self.value.idle = False
+            if kind == "user" and (record.get("isMeta") or injected(text)):
+                if not record.get("isMeta"):
+                    self.value.idle = False
+                if marker:
+                    self.parents.add(marker)
                 return
             if kind == "user" and text:
                 parent = record.get("parentUuid")
-                if parent and self.messages and parent != self.last_message:
+                if parent and self.last_message and parent not in self.parents:
                     self.rewind(digest((self.identity, "branch", parent, marker)))
                 self.start(text, marker)
             elif kind == "assistant":
@@ -189,9 +190,12 @@ class Transcript:
                         "summary": content[:700], "next_action": None}
             elif kind == "system" and record.get("subtype") == "compact_boundary":
                 self.rewind(marker)
-            if kind in ("user", "assistant") and marker:
-                self.messages.add(marker)
-                self.last_message = marker
+            if marker:
+                if kind in ("user", "assistant") and visible(text):
+                    self.parents = {marker}
+                    self.last_message = marker
+                else:
+                    self.parents.add(marker)
         else:
             payload = record.get("payload", {})
             if not isinstance(payload, dict):

@@ -45,6 +45,55 @@ class RecapCase(ConsoleCase):
 
 
 class RecapInstructionFiltering(RecapCase):
+    def test_skipped_parent_records_do_not_rewind_completed_history(self):
+        for name, records, parent in (
+                ('direct-parent', [], 'one-reply'),
+                ('metadata-parent', [{'uuid': 'metadata', 'parentUuid': 'one-reply', 'type': 'user',
+                                      'isMeta': True, 'message': {'content': 'Context metadata'}}], 'metadata'),
+                ('system-parent', [{'uuid': 'duration', 'parentUuid': 'one-reply', 'type': 'system',
+                                    'subtype': 'turn_duration'}], 'duration'),
+                ('slash-parent', [
+                    {'uuid': 'caveat', 'parentUuid': 'one-reply', 'type': 'user',
+                     'message': {'content': '<local-command-caveat>Local command output</local-command-caveat>'}},
+                    {'uuid': 'command', 'parentUuid': 'caveat', 'type': 'user',
+                     'message': {'content': '<command-name>/model</command-name><command-args>chosen-model</command-args>'}},
+                    {'uuid': 'stdout', 'parentUuid': 'command', 'type': 'user',
+                     'message': {'content': '<local-command-stdout>Model changed.</local-command-stdout>'}}], 'stdout')):
+            with self.subTest(name=name):
+                path = self.transcript(name)
+                self.exchange(path, name=name)
+                self.append(path, {'sessionId': name, 'type': 'system', 'subtype': 'away_summary', 'content': 'Clock complete.'})
+                before = self.source(name).revision
+                for record in records:
+                    self.append(path, {'sessionId': name, **record})
+                self.append(path, {'sessionId': name, 'uuid': 'next', 'parentUuid': parent, 'type': 'user',
+                                   'message': {'content': 'Add alarms'}})
+                source = self.source(name)
+                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
+                self.assertEqual(('Clock complete.', before, 1), (result.text, source.revision, len(source.history)))
+                self.append(path, {'sessionId': name, 'uuid': 'next-reply', 'parentUuid': 'next', 'type': 'assistant',
+                                   'message': {'content': [{'type': 'text', 'text': 'Alarms added.'}], 'stop_reason': 'end_turn'}})
+                self.assertEqual(['Build a clock', 'Add alarms'],
+                                 [exchange[0]['text'] for exchange in self.source(name).history])
+
+    def test_an_earlier_or_outside_parent_invalidates_recaps_from_an_abandoned_branch(self):
+        for name, parent in (('earlier-parent', 'one-reply'), ('outside-parent', 'outside-the-tail'),
+                             ('older-skipped-parent', 'older-metadata')):
+            with self.subTest(name=name):
+                path = self.transcript(name)
+                self.exchange(path, name=name)
+                self.append(path, {'sessionId': name, 'uuid': 'older-metadata', 'parentUuid': 'one-reply',
+                                   'type': 'user', 'isMeta': True, 'message': {'content': 'Earlier context metadata'}})
+                self.exchange(path, name=name, prompt='Add alarms', turn='two')
+                self.append(path, {'sessionId': name, 'type': 'system', 'subtype': 'away_summary', 'content': 'Alarms added.'})
+                source = self.source(name)
+                cached = recaps.recap(source, source.native)
+                self.append(path, {'sessionId': name, 'uuid': 'branch', 'parentUuid': parent, 'type': 'user',
+                                   'message': {'content': 'Add a stopwatch instead'}})
+                source = self.source(name)
+                self.assertEqual(('Add a stopwatch instead', [], None), (source.request, source.history, source.native))
+                self.assertFalse(recaps.valid(cached, source))
+
     def test_registered_summaries_drop_tagged_payloads_for_generic_processes(self):
         write_json(self.folder('generic') / 'agent.json', {
             'schema_version': 1, 'summary': 'Current work <unknown-event>opaque-id</unknown-event> continues.'})
