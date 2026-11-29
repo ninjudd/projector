@@ -686,6 +686,49 @@ class InstallTests(unittest.TestCase):
         self.assertIn(f"plugin-current codex {expected}", result.stdout)
         self.assertIn(f"marketplace    codex git {ROOT}", result.stdout)
 
+    def test_status_reports_claude_codes_gh_stack_plugin_beside_projector(self) -> None:
+        # The installer only warns when it cannot add gh-stack, and Projector
+        # fails to load in Claude Code without it, so status names it missing.
+        self.host_has("claude", marketplace="github", version="0.2.0", source="ninjudd/projector")
+
+        result = self.install("status")
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("deps-absent    ⚠️  claude gh-stack@projector, which Projector needs to load "
+                      "-- run ./install.sh claude", result.stdout)
+
+        (self.state / "claude-plugins.json").write_text(json.dumps([
+            {"id": "projector@projector", "version": "0.2.0"}, {"id": "gh-stack@projector", "version": "0.2.1"}]))
+        result = self.install("status")
+
+        self.assertIn("deps           claude gh-stack@projector 0.2.1", result.stdout)
+        self.assertNotIn("deps-absent", result.stdout)
+
+    def test_status_reports_codexs_gh_stack_plugin_beside_projector(self) -> None:
+        # Codex gets GitHub's gh-stack skill only from this plugin, which the
+        # installer adds with a warning when it cannot.
+        self.host_has("codex", marketplace="git", version="0.2.0", source="ninjudd/projector")
+
+        result = self.install("status")
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("deps-absent    ⚠️  codex gh-stack@projector, which holds GitHub's gh-stack skill "
+                      "-- run ./install.sh codex", result.stdout)
+
+        (self.state / "codex-plugins.json").write_text(json.dumps({"installed": [
+            {"pluginId": "projector@projector", "version": "0.2.0"},
+            {"pluginId": "gh-stack@projector", "version": "0.2.1"}]}))
+        result = self.install("status")
+
+        self.assertIn("deps           codex gh-stack@projector 0.2.1", result.stdout)
+        self.assertNotIn("deps-absent", result.stdout)
+
+    def test_status_says_nothing_of_gh_stack_without_projector(self) -> None:
+        result = self.install("status")
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertNotIn("deps", result.stdout)
+
     def test_status_flags_a_marketplace_that_reads_a_checkout(self) -> None:
         checkout = self.checkout_with_origin("https://github.com/acme/projector.git")
         self.host_has("claude", marketplace="directory", version="0.2.0", source=str(checkout))
