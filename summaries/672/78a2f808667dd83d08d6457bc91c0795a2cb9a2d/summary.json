@@ -1,0 +1,86 @@
+{
+ "version": 1,
+ "name": "Organization secrets in CI setup",
+ "project": "review-in-ci",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 672,
+  "title": "Count organization secrets when init sets a CI review's credential",
+  "head": "78a2f808667dd83d08d6457bc91c0795a2cb9a2d",
+  "headRef": "init-org-secrets",
+  "base": "d4f93af0493dd3ab6715deee9cfd312d8a969f9b",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "<code>project init --ci-review</code> sets up a GitHub Actions workflow that reviews each pull request, and makes sure the secret that holds the review model's credential, such as <code>CLAUDE_CODE_OAUTH_TOKEN</code>, is set. Until now it decided that from <code>gh secret list --repo</code>, which lists only the repository's own secrets.",
+   "An organization can share one secret with many repositories. That list never showed it, so <code>init</code> asked for the token again, and the answer became a repository secret. GitHub gives a repository secret precedence over an organization secret of the same name, so the new copy hid the shared one.",
+   "This pull request has <code>init</code> also read the organization secrets the repository can see, count them as set, and warn, with the <code>gh secret delete</code> command, when a repository copy hides one."
+  ],
+  "cards": [
+   {
+    "id": "terms",
+    "title": "Terms",
+    "html": "<ul class=\"tight\"><li><b>Repository secret</b>: a secret set on one repository; <code>gh secret list --repo</code> lists these.</li><li><b>Organization secret</b>: a secret set once on an organization and shared with some or all of its repositories; <code>GET /repos/{owner}/{repo}/actions/organization-secrets</code> lists the ones a repository can see.</li><li><b>Credential kinds</b>: each agent reads one of two secrets, a subscription token or an API key. The action refuses to start when both are set.</li></ul>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "init",
+   "title": "How init counts a credential",
+   "kicker": "<code>set_ci_secrets</code> reads organization secrets beside the repository's",
+   "intro": [
+    "<code>set_ci_secrets</code> runs once per <code>init --ci-review</code>. It now reads two sets of names: <code>listed</code>, the repository's own secrets, and <code>shared</code>, the organization secrets shared with the repository, from the new <code>shared_secrets</code>.",
+    "<ul><li><b>A shared credential counts as set.</b> <code>init</code> reports it as set <i>by the organization</i> and prompts for nothing.</li><li><b>A repository copy that hides a shared one is named</b>, with the command that deletes it.</li><li><b>Two kinds across the two levels are two credentials</b>, which the action refuses, so <code>init</code> warns as before.</li><li><b>An unreadable organization list reads as empty</b>, so a personal repository, where GitHub answers <code>422</code>, behaves as it did.</li></ul>"
+   ],
+   "checks": [
+    {
+     "kind": "context",
+     "text": "The plan at <code>docs/projects/review-in-ci/readme.md</code>, § 2.10 step 3, still says <code>init</code> lists only the repository's secrets with <code>gh secret list</code>; the living documentation in <code>docs/review-in-ci.md</code> carries the new behavior."
+    }
+   ],
+   "files": [
+    {
+     "path": "src/projector/cli.py",
+     "note": "Adds <code>shared_secrets</code> and has <code>set_ci_secrets</code> and <code>set_app_key</code> count its names.",
+     "checks": [
+      {
+       "kind": "verify",
+       "text": "<code>shared_secrets</code> catches <code>SummaryError</code>, the only error <code>summary.gh</code> raises, so any refusal of the organization list leaves <code>init</code> as it was at the base. Traced through <code>summary.gh</code>.",
+       "line": 4005
+      },
+      {
+       "kind": "context",
+       "text": "The warning covers every credential name of each wanted agent, and <code>PROJECTOR_APP_PRIVATE_KEY</code> only when an app is named, because those are the names the generated workflow reads from <code>secrets</code>.",
+       "line": 4033
+      },
+      {
+       "kind": "verify",
+       "text": "<code>present</code> iterates the agent's credential names, so a name in both <code>listed</code> and <code>shared</code> counts once and does not trip the two-credentials warning. Covered by the hidden-copy test, which expects the plain <i>is set</i> line.",
+       "line": 4038
+      }
+     ]
+    },
+    {
+     "path": "tests/test_ci.py",
+     "note": "The <code>gh</code> fake answers the organization-secrets call, and four tests cover a shared secret, a hidden copy, two kinds across levels, and an unreadable list."
+    }
+   ]
+  },
+  {
+   "id": "docs",
+   "title": "Documentation",
+   "kicker": "How organization secrets count, in the CI review guide",
+   "intro": [
+    "The guide's description of <code>init</code>'s secret step now says that a shared organization secret counts as set and that <code>init</code> warns about a repository copy that hides one."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "docs/review-in-ci.md"
+    }
+   ]
+  }
+ ]
+}

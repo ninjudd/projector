@@ -1,0 +1,149 @@
+diff --git a/docs/review-in-ci.md b/docs/review-in-ci.md
+index 98dd5f0f..80e3a357 100644
+--- a/docs/review-in-ci.md
++++ b/docs/review-in-ci.md
+@@ -42,7 +42,12 @@ project: the claude review needs CLAUDE_CODE_OAUTH_TOKEN: run `claude setup-toke
+ 3. **Sets the credential secret** for each agent that has none. `gh`
+    prompts for the value without showing it, so the value never passes
+    through Projector or a command line. Without a terminal, `init` prints
+-   the `gh secret set` command to run instead.
++   the `gh secret set` command to run instead. An organization secret
++   shared with the repository counts as set, so one token can serve every
++   repository in an organization. A workflow reads a repository secret in
++   place of an organization secret of the same name, so when both exist,
++   `init` warns that the repository's copy hides the organization's and
++   prints the `gh secret delete` command that removes it.
+ 4. **Says what the review depends on**: a Projector site, for summaries, and
+    any `review.gate` step that a hosted runner cannot run.
+ 
+diff --git a/src/projector/cli.py b/src/projector/cli.py
+index 83fae011..5250f2af 100644
+--- a/src/projector/cli.py
++++ b/src/projector/cli.py
+@@ -3995,6 +3995,17 @@ def set_app_key(repo: str, slug: str, listed: set[str]) -> None:
+         print(f"project: set {ci.APP_KEY}; delete {source} now that the secret holds it", file=sys.stderr)
+ 
+ 
++def shared_secrets(repo: str) -> set[str]:
++    """The names of the organization secrets that `repo`'s workflows can read, which `gh secret list --repo`
++    leaves out. A repository a person owns has none, and an account that may not read them finds none, so a
++    failure reads as none rather than stopping `init`."""
++    try:
++        return set(summary.gh("api", f"repos/{repo}/actions/organization-secrets", "--paginate", "--jq",
++                              ".secrets[].name").split())
++    except summary.SummaryError:
++        return set()
++
++
+ def set_ci_secrets(repo: str, agents: dict[str, str], kind: Optional[str], app: Optional[str] = None) -> None:
+     """Report each agent's credential secret, and the app's private key when `app` names one, and at a terminal
+     have `gh` set a missing one, so the workflow can start the agent and post as the app. A `runner` kind sets
+@@ -4016,14 +4027,22 @@ def set_ci_secrets(repo: str, agents: dict[str, str], kind: Optional[str], app:
+         print(f"project: could not list {repo}'s secrets: {error}; setting a secret takes admin access, so an admin "
+               f"of {repo} can run {', '.join(f'`{c}`' for c in commands)}", file=sys.stderr)
+         return
++    # A workflow reads a repository secret in place of an organization secret of the same name, so both count as
++    # set, and a repository copy hides the organization's.
++    shared = shared_secrets(repo)
++    read = {secret for agent in wanted for secret in ci.CREDENTIALS[agent].values()} | ({ci.APP_KEY} if app else set())
++    for name in sorted(listed & shared & read):
++        print(f"project: {name} is set for {repo} and by its organization, and the workflow reads {repo}'s; run "
++              f"`gh secret delete {name} --repo {repo}` to use the organization's", file=sys.stderr)
+     for agent, name in wanted.items():
+-        present = [secret for secret in ci.CREDENTIALS[agent].values() if secret in listed]
++        present = [secret for secret in ci.CREDENTIALS[agent].values() if secret in listed | shared]
+         command = f"gh secret set {name} --repo {repo}"
+         if len(present) > 1:
+             print(f"project: both {' and '.join(present)} are set, so the {agent} review refuses to start; delete "
+                   "the one you do not mean to use", file=sys.stderr)
+         elif present:
+-            print(f"project: {present[0]} is set for the {agent} review", file=sys.stderr)
++            source = "" if present[0] in listed else " by the organization"
++            print(f"project: {present[0]} is set for the {agent} review{source}", file=sys.stderr)
+         elif not sys.stdin.isatty():
+             print(f"project: the {agent} review needs {name}; {ci.WHERE[name]}, with `{command}`", file=sys.stderr)
+         else:
+@@ -4041,7 +4060,7 @@ def set_ci_secrets(repo: str, agents: dict[str, str], kind: Optional[str], app:
+                 print(f"project: could not set {name}; setting a secret takes admin access, so an admin of {repo} "
+                       f"can run `{command}`", file=sys.stderr)
+     if app:
+-        set_app_key(repo, app, listed)
++        set_app_key(repo, app, listed | shared)
+ 
+ 
+ def write_clean_workflow(root: Path) -> FileAction:
+diff --git a/tests/test_ci.py b/tests/test_ci.py
+index 4c55de33..9deb6291 100644
+--- a/tests/test_ci.py
++++ b/tests/test_ci.py
+@@ -31,6 +31,8 @@ def setUp(self) -> None:
+                        check=True)
+         self.enterContext(mock.patch.object(review, "run_gh", RulesetGitHub()))
+         self.secrets: list[str] = []
++        # The organization secrets shared with the repository, or None when the account may not list them.
++        self.shared: list[str] | None = []
+         self.gh_calls: list[tuple[str, ...]] = []
+         self.enterContext(mock.patch.object(summary, "gh", side_effect=self.gh))
+         self.enterContext(mock.patch.object(summary, "push_decision",
+@@ -55,6 +57,10 @@ def gh(self, *args: str) -> str:
+         self.gh_calls.append(args)
+         if args[:2] == ("secret", "list"):
+             return json.dumps([{"name": name} for name in self.secrets])
++        if args[:2] == ("api", "repos/acme/app/actions/organization-secrets"):
++            if self.shared is None:
++                raise summary.SummaryError("HTTP 403: Resource not accessible by integration")
++            return "".join(f"{name}\n" for name in self.shared)
+         raise AssertionError(f"unexpected gh call: {args}")
+ 
+     def init(self, *extra: str) -> tuple[int, str, str]:
+@@ -128,6 +134,50 @@ def test_a_present_secret_is_kept_and_two_of_one_agent_are_reported(self) -> Non
+         self.assertIn("ANTHROPIC_API_KEY is set for the claude review", err)
+         self.assertIn("both CODEX_AUTH_JSON and OPENAI_API_KEY are set, so the codex review refuses to start", err)
+ 
++    def test_an_organization_secret_shared_with_the_repository_counts_as_set(self) -> None:
++        # Catches an init that asks again for a credential the organization already shares, which sets a repository
++        # secret that the workflow then reads in place of the organization's, and an empty answer that hides it.
++        self.at_a_terminal()
++        self.shared = ["CLAUDE_CODE_OAUTH_TOKEN"]
++
++        code, _, err = self.init("--ci-review")
++
++        self.assertEqual(0, code, err)
++        self.assertEqual([], self.set)
++        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN is set for the claude review by the organization", err)
++
++    def test_a_repository_secret_that_hides_the_organizations_is_reported(self) -> None:
++        # Catches a repository copy, such as one an earlier init set, that silently overrides the organization's.
++        self.at_a_terminal()
++        self.secrets = self.shared = ["CLAUDE_CODE_OAUTH_TOKEN"]
++
++        _, _, err = self.init("--ci-review")
++
++        self.assertEqual([], self.set)
++        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN is set for acme/app and by its organization, and the workflow reads "
++                      "acme/app's; run `gh secret delete CLAUDE_CODE_OAUTH_TOKEN --repo acme/app` to use the "
++                      "organization's", err)
++        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN is set for the claude review\n", err)
++
++    def test_one_credential_in_the_repository_and_another_in_the_organization_are_two(self) -> None:
++        # Catches a check that counts only the repository's secrets, which would pass a job the action refuses.
++        self.at_a_terminal()
++        self.secrets, self.shared = ["ANTHROPIC_API_KEY"], ["CLAUDE_CODE_OAUTH_TOKEN"]
++
++        _, _, err = self.init("--ci-review")
++
++        self.assertIn("so the claude review refuses to start", err)
++
++    def test_a_secret_is_set_as_before_when_the_organizations_list_is_unreadable(self) -> None:
++        # Catches an init that stops, or skips the secret, for an account that may not list organization secrets.
++        self.at_a_terminal()
++        self.shared = None
++
++        code, _, err = self.init("--ci-review")
++
++        self.assertEqual(0, code, err)
++        self.assertEqual([(["gh", "secret", "set", "CLAUDE_CODE_OAUTH_TOKEN", "--repo", "acme/app"], None)], self.set)
++
+     def test_an_agent_the_action_has_no_model_for_is_refused_before_anything_is_written(self) -> None:
+         # Its job would stop before it reviewed anything, on every pull request.
+         code, _, err = self.init("--ci-review", "--ci-agents", "claude,codex")
