@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from contextlib import contextmanager
 from unittest.mock import patch
 
 from projector import agent_console, console, recaps, recap_worker, runtime, runtime_backends, session_metadata, watch
@@ -42,6 +43,25 @@ class RecapCase(ConsoleCase):
         self.console.metadata.read({name: backend})
         return self.console.metadata.conversation(self.root, name, backend)
 
+
+    @contextmanager
+    def transcript_reads(self, path):
+        original = Path.open
+        sizes = []
+        class Counted:
+            def __init__(self, stream): self.stream = stream
+            def __enter__(self): self.stream.__enter__(); return self
+            def __exit__(self, *args): return self.stream.__exit__(*args)
+            def __getattr__(self, name): return getattr(self.stream, name)
+            def read(self, size=-1):
+                value = self.stream.read(size)
+                sizes.append(len(value))
+                return value
+        def opened(value, *args, **kwargs):
+            stream = original(value, *args, **kwargs)
+            return Counted(stream) if value == path else stream
+        with patch.object(Path, 'open', opened):
+            yield sizes
 
 
 class RecapInstructionFiltering(RecapCase):
@@ -298,6 +318,47 @@ class RecapAttachments(RecapCase):
 
 
 class RecentRecapHistory(RecapCase):
+    def test_tool_heavy_cold_and_jumped_tails_find_own_updates_without_generating(self):
+        for name, warm in (('cold-heavy', False), ('jumped-heavy', True)):
+            with self.subTest(name=name):
+                path = self.transcript(name)
+                self.append(path, {'sessionId': name, 'customTitle': 'Current task'},
+                            {'type': 'tool', 'content': 'x' * (3 * 1024 * 1024)},
+                            {'sessionId': name, 'uuid': 'own-update', 'type': 'assistant', 'message': {
+                                'content': [{'type': 'text', 'text': 'I am checking the latest labels.'}], 'stop_reason': 'tool_use'}})
+                if warm:
+                    self.source(name)
+                peer = 'Another Claude session sent a message: <peer-message>Unrelated task update.</peer-message>'
+                self.append(path, {'type': 'api-request', 'content': 'x' * (1536 * 1024)},
+                            {'sessionId': name, 'type': 'last-prompt', 'lastPrompt': peer, 'leafUuid': 'peer'})
+                if warm:
+                    self.append(path, {'sessionId': name, 'uuid': 'peer', 'type': 'user', 'message': {'content': peer}})
+                self.clock.now += 1
+                with self.transcript_reads(path) as sizes:
+                    self.console.tick()
+                    result = self.console.sessions[name].description
+                    self.assertEqual(('I am checking the latest labels.', 'latest agent update', 'Current task'),
+                                     (result.text, result.source, self.console.sessions[name].label))
+                    self.assertLessEqual(sum(sizes), session_metadata.READ_BYTES + 2 * 1024 * 1024)
+                    self.assertFalse(read_json(self.folder(name) / 'recap-request.json')['pending'])
+                    before = sum(sizes)
+                    self.clock.now += 1
+                    self.console.tick()
+                    self.assertEqual(before, sum(sizes))
+
+    def test_a_tool_only_lookback_stops_at_the_cap_and_preserves_the_registered_fallback(self):
+        path = self.transcript()
+        self.append(path, {'type': 'api-request', 'content': 'x' * (4 * 1024 * 1024)})
+        with self.transcript_reads(path) as sizes:
+            self.console.tick()
+            self.assertEqual('Registered goal', self.console.sessions['s1'].description.text)
+            self.assertLessEqual(sum(sizes), session_metadata.READ_BYTES + 2 * 1024 * 1024)
+            before = sum(sizes)
+            self.clock.now += 1
+            self.console.tick()
+            self.assertEqual(before, sum(sizes))
+        self.assertFalse(read_json(self.folder('s1') / 'recap-request.json')['pending'])
+
     def test_a_recent_completed_reply_is_usable_when_its_request_is_outside_the_tail(self):
         path = self.transcript()
         self.append(path, {'sessionId': 's1', 'uuid': 'old-request', 'type': 'user', 'message': {'content': 'Ancient goal'}},
@@ -306,7 +367,7 @@ class RecentRecapHistory(RecapCase):
                         'content': [{'type': 'text', 'text': '<private-payload>opaque-id</private-payload>The latest labels are fixed.'}], 'stop_reason': 'end_turn'}})
         self.console.tick()
         source = self.source()
-        self.assertEqual(('The latest labels are fixed.', 'latest reply', True),
+        self.assertEqual(('The latest labels are fixed.', 'latest agent update', True),
                          (self.console.sessions['s1'].description.text, self.console.sessions['s1'].description.source, source.idle))
         self.assertEqual([[{'role': 'assistant', 'text': 'The latest labels are fixed.'}]], source.history)
         self.assertTrue(read_json(self.folder('s1') / 'recap-request.json')['pending'])
@@ -331,22 +392,8 @@ class RecentRecapHistory(RecapCase):
                                 {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Latest labels fixed.'}]}},
                                 {'type': 'event_msg', 'payload': {'type': 'task_complete', 'turn_id': 'latest'}})
                     expected = 'Fix the latest labels'
-                original = Path.open
-                sizes = []
-                class Counted:
-                    def __init__(self, stream): self.stream = stream
-                    def __enter__(self): self.stream.__enter__(); return self
-                    def __exit__(self, *args): return self.stream.__exit__(*args)
-                    def __getattr__(self, attr): return getattr(self.stream, attr)
-                    def read(self, size=-1):
-                        data = self.stream.read(size)
-                        sizes.append(len(data))
-                        return data
-                def opened(value, *args, **kwargs):
-                    stream = original(value, *args, **kwargs)
-                    return Counted(stream) if value == path else stream
                 self.clock.now += 1
-                with patch.object(Path, 'open', opened):
+                with self.transcript_reads(path) as sizes:
                     self.console.tick()
                 source = self.console.metadata.conversation(self.root, name, backend)
                 self.assertEqual((expected, 'Fix the latest labels', True),

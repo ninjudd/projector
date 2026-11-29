@@ -14,6 +14,7 @@ from typing import Callable
 from . import config, watch
 
 READ_BYTES = 256 * 1024
+LOOKBACK_BYTES = 2 * 1024 * 1024
 
 
 def clean(text: str) -> str:
@@ -59,7 +60,8 @@ def without_markup(text: str) -> str:
 
 def injected(text: str) -> bool:
     injections = ("PROJECTOR WATCH", "PEER MESSAGE", "PEER REPLY", "ANSWER ", "DONE ", "STARTED ", "UNCLEAR ",
-                  "DECLINED ", "# AGENTS.md instructions", "You are performing a CONTEXT")
+                  "DECLINED ", "# AGENTS.md instructions", "You are performing a CONTEXT",
+                  "Another Claude session sent a message:")
     return text.lstrip().startswith(injections) or bool(text.strip() and "<" in text and not without_markup(text).strip())
 
 
@@ -84,6 +86,7 @@ class Conversation:
     idle: bool = False
     ready: bool = False
     request: str = ""
+    reply: str = ""
     model: str = ""
     provider: str = ""
     history: list[list[dict]] = field(default_factory=list)
@@ -125,7 +128,7 @@ class Transcript:
         self.value.revisions.clear()
         self.value.history.clear()
         self.value.native = None
-        self.value.revision = self.value.request = ""
+        self.value.revision = self.value.request = self.value.reply = ""
         self.value.idle = False
         self.pending = []
 
@@ -133,6 +136,7 @@ class Transcript:
         text = visible(text)
         if not text:
             return
+        self.value.reply = text[-8192:]
         if self.pending and self.pending[-1]["role"] == "assistant":
             self.pending[-1]["text"] = (self.pending[-1]["text"] + " " + text)[-8192:]
         else:
@@ -231,11 +235,15 @@ class Transcript:
                 if event == "thread_rolled_back":
                     self.rewind(digest((self.identity, marker, payload)))
 
-    def read(self, path: Path) -> Conversation:
+    def read(self, path: Path, keys: tuple[str, ...] = ()) -> Conversation:
         if not path.is_file():
             return replace(self.value, ready=False, idle=False)
         self.path = path
-        self.reader.read(path, "sessionId", (), self.consume, self.reset)
+        self.reader.read(path, "sessionId", keys, self.consume, self.reset)
+        if self.reader.jumped and not (self.value.request or self.value.reply or self.value.native):
+            self.reader = MetadataFile(recent=True)
+            self.reset()
+            self.reader.read(path, "sessionId", keys, self.consume, self.reset, limit=LOOKBACK_BYTES)
         self.update_epoch()
         return self.value
 
@@ -243,6 +251,7 @@ class Transcript:
 @dataclass
 class MetadataFile:
     recent: bool = False
+    jumped: bool = False
     signature: tuple | None = None
     offset: int = 0
     partial: bool = False
@@ -252,7 +261,9 @@ class MetadataFile:
     records: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def read(self, path: Path, identifier: str, keys: tuple[str, ...],
-             consume: Callable[[dict], None] | None = None, reset: Callable[[], None] | None = None) -> dict[str, dict[str, str]]:
+             consume: Callable[[dict], None] | None = None, reset: Callable[[], None] | None = None,
+             *, limit: int | None = None) -> dict[str, dict[str, str]]:
+        self.jumped = False
         header: list[bytes] = []
         try:
             stat = path.stat()
@@ -262,7 +273,7 @@ class MetadataFile:
             replaced = self.signature is not None and signature != self.signature and (
                 signature[:2] != self.signature[:2] or stat.st_size <= self.signature[2])
             with path.open("rb") as stream:
-                budget = READ_BYTES
+                budget = READ_BYTES if limit is None else limit
                 if not replaced and signature != self.signature and self.anchor:
                     stream.seek(self.offset - len(self.anchor))
                     replaced = stream.read(len(self.anchor)) != self.anchor
@@ -275,6 +286,7 @@ class MetadataFile:
                     if reset is not None:
                         reset()
                 if self.recent and stat.st_size - self.offset > budget:
+                    self.jumped = True
                     stream.seek(0)
                     first = stream.read(min(64 * 1024, budget // 4))
                     header = first.split(b"\n")[:-1]
@@ -452,11 +464,8 @@ class SessionMetadata:
             if name not in self.conversations or self.conversations[name].backend != "claude":
                 self.conversations[name] = Transcript(name, "claude")
             transcript = self.conversations[name]
-            records = transcript.reader.read(
-                path, "sessionId", ("customTitle", "aiTitle", "agentName", "cwd"),
-                transcript.consume, transcript.reset)
-            transcript.path = path
-            transcript.update_epoch()
+            transcript.read(path, ("customTitle", "aiTitle", "agentName", "cwd"))
+            records = transcript.reader.records
             record = records.get(name)
             if record:
                 title = record.get("customTitle") or record.get("aiTitle") or record.get("agentName", "")

@@ -3468,8 +3468,9 @@ The session list has four aligned fields, without headings:
 - **Recap** describes the goal, progress, and remaining work. It prefers a
   saved native Claude recap or the shared local generated recap. Before the
   first recap, it shows the latest substantive user request, a recent
-  completed reply when its request is unavailable, the registered summary,
-  or an empty description. Generic processes show their registered summaries.
+  update from the agent when its request is unavailable, the registered
+  summary, or an empty description. Generic processes show their registered
+  summaries.
   Tagged blocks and their contents are excluded from summary input;
   surrounding plain text stays visible. Standalone tag markup is omitted
   without removing the following explanation. Questions and requests stay
@@ -3491,13 +3492,19 @@ generic process restores the hints. In a managed chat, press Up, then `p`
 for Details. The prompt draft stays intact.
 
 Startup reads the recent end of each transcript rather than replaying its
-history. Each changed transcript has a 256 KiB read budget, split between
-a small header sample for identity and metadata and the recent tail. The
-console keeps at most eight recent exchanges and follows new records as
-they arrive. A large append skips straight to the recent tail. Partial
+history. Normal reads use at most 256 KiB, split between a small header
+sample for identity and metadata and the recent tail. If a cold start or
+large append lands in tool-only data, one additional tail lookup reads at
+most 2 MiB. Together the two reads use at most 2.25 MiB; unchanged files
+are not rescanned. The console keeps at most eight recent exchanges and
+follows new records as they arrive.
+
+The latest visible agent update can provide a preview while work continues.
+Peer messages and picker snapshots are not substitutes for the session's
+own visible text. Preview text does not establish turn completion: partial
 records and turns without a known completion do not trigger generation.
-When the tail contains no usable text, the registered summary is the
-fallback.
+When neither bounded lookup finds usable text, the registered summary is
+the fallback.
 
 Generation uses the session provider's normal usage allowance. It runs only
 while a console has renewed demand, through an isolated request with no

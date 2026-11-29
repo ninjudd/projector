@@ -178,9 +178,10 @@ class Recaps:
             text = session_metadata.clean(cached["summary"] + " " + (cached.get("next_action") or ""))
             result = Description(text, cached.get("source", "generated"), cached.get("through_at", 0), "current" if fresh else "refresh waiting")
         else:
-            reply = source.history[-1][-1]["text"] if source.history else ""
+            reply = source.reply or (source.history[-1][-1]["text"] if source.history else "")
             result = Description(source.request or reply or fallback,
-                                 "latest request" if source.request else "latest reply" if reply else "registered summary")
+                                 "latest request" if source.request else "latest agent update" if source.reply else
+                                 "latest reply" if reply else "registered summary")
         pending = enabled and not fresh and source.ready and source.idle and bool(source.revision and source.history)
         if now >= self.next_demand.get(name, 0):
             with locked(folder):
