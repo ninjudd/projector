@@ -1294,6 +1294,7 @@ installed from, from any directory, with the installer's own targets:
 project upgrade          # all, the installer's default
 project upgrade cli
 project upgrade status
+project upgrade --force  # install the release again even when it is installed
 ```
 
 How it upgrades depends on where pip recorded that the command came from:
@@ -1343,6 +1344,33 @@ source is missing, when a checkout or its `install.sh` no longer exists, or
 when the released installer cannot be downloaded.
 
 `upgrade` has no `--json` mode because the installer owns the output.
+
+### Skip an install that is already current
+
+Installing the CLI and every host plugin again takes minutes even when
+nothing changes, so a release install checks first. `upgrade` downloads the
+release's installer, runs its `status`, and compares each target as
+[Check the install against the release](#check-the-install-against-the-release)
+describes. When everything matches, it installs nothing, exits 0, and prints
+one row:
+
+```text
+current        what is installed already matches the v0.9.0 release, so nothing was installed -- run project upgrade --force to install it again
+```
+
+Matching versions are not always enough. `upgrade` still installs when
+`status` prints one of these rows for a host the targets include:
+
+- **`from-checkout`**, because the install moves that marketplace to the
+  repository.
+- **`deps-absent`**, because the install adds the `gh-stack` plugin that
+  Projector needs to load in Claude Code.
+
+For the `all` target, it also installs on a `stack-absent` or `stack-stale`
+row, because that target installs `gh stack`.
+
+Pass `--force` to install anyway, for example to repair an install whose
+versions match but whose files do not. A checkout install is never skipped.
 
 ### Check the install against the release
 
@@ -1416,7 +1444,9 @@ as a release older than this check cannot, or that no `project` is on your
 outdated Projector section or site workflow. An install that fails can still
 have replaced the command, so after a failure `upgrade` lists what changed but
 prints no `init-current` or `init-unknown` row. A target that leaves the CLI
-alone, such as `claude` or `status`, changes nothing `init` writes.
+alone, such as `claude` or `status`, changes nothing `init` writes. An
+upgrade that installs nothing because everything is `current` prints none of
+these rows.
 
 The rows compare two installs, not your repositories. A repository where you
 skipped `init` after an earlier upgrade can still be behind when this one

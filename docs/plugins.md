@@ -1258,7 +1258,9 @@ to move it to: the plugin goes stale with the checkout until `./install.sh
 <host>` moves it. `plugin-current` reports an installed plugin at the
 checkout's manifest version, `plugin-stale` one at another version, and
 `plugin-absent` a host with none. `hooks-absent` reports a Codex without the
-`projector-hooks` plugin, and `hooks` names the one it has.
+`projector-hooks` plugin, and `hooks` names the one it has. `deps-absent`,
+with a ⚠️ marker, reports a Claude Code that has Projector but not the
+`gh-stack` plugin Projector needs to load, and `deps` names the one it has.
 
 The first row is about the checkout itself. The installer fetches the current
 branch's upstream and prints `repo-current` when the checkout matches it,

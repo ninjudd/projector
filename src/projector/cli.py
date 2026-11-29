@@ -309,10 +309,15 @@ def report_init_changes(before: dict[str, dict[str, str]], succeeded: bool) -> N
 
 
 class ReleaseCheck(NamedTuple):
-    """The rows that say whether an install matches its release, and whether something does not."""
+    """The rows that say whether an install matches its release, and whether something does not.
+
+    `current` says the install was skipped, because what was installed
+    already matched the release.
+    """
 
     rows: list[tuple[str, str, bool]]
     mismatched: bool
+    current: bool = False
 
 
 MISMATCHED = 1
@@ -322,42 +327,62 @@ UPGRADE_RETRY_SECONDS = 30
 MISMATCH_ROWS = {"cli-missing", "cli-stale", "plugin-absent", "plugin-stale", "plugin-ahead", "hooks-absent"}
 # The rows it prints when it has no release version to compare with.
 UNCOMPARED_ROWS = {"cli-installed", "plugin"}
+# Rows that name something a host's install would change although its plugins
+# match the release: a marketplace it moves off a checkout, and a gh-stack
+# plugin it adds.
+HOST_INSTALL_ROWS = {"from-checkout", "deps-absent"}
+# The rows it prints for a `gh stack` extension that the `all` target would install or upgrade.
+STACK_INSTALL_ROWS = {"stack-absent", "stack-stale"}
 TARGET_SCOPES = {"all": {"cli", "claude", "codex"}, "cli": {"cli"}, "claude": {"claude"}, "codex": {"codex"}}
 
 
-def check_release(script: Path, environment: dict[str, str], targets: list[str],
-                  tag: Optional[str]) -> Optional[ReleaseCheck]:
-    """Compare what the install left with its release, by the released installer's own `status`.
+def installer_status(script: Path, environment: dict[str, str]) -> Optional[list[tuple[str, str]]]:
+    """Each row the installer's `status` prints, as its name and its text, or None when `status` fails."""
 
-    `status` asks the `project` on PATH for its version, since this process
-    still runs the command the install replaced, and asks each host for its
-    plugins. A host that is not installed is not a mismatch, and a target
-    the installer does not install, such as `status`, has nothing to check.
-    """
-
-    scopes = TARGET_SCOPES.get(targets[0] if targets else "all")
-    if scopes is None:
-        return None
-    release = f"the {tag} release" if tag else "the newest release"
-    unchecked = ReleaseCheck([("unverified", f"could not compare what this upgrade installed with {release} -- "
-                               "run project upgrade status to compare", True)], False)
     try:
         status = subprocess.run(["bash", str(script), "status"], env=environment, capture_output=True, text=True,
                                 timeout=300, check=False)
     except (OSError, subprocess.SubprocessError):
-        return unchecked
+        return None
     if status.returncode != 0:
-        return unchecked
-    seen, uncompared, mismatches = set(), False, []
+        return None
+    rows = []
     for line in status.stdout.splitlines():
         name, _, text = line.partition(" ")
-        text = text.strip()
-        if name.startswith("cli"):
-            scope = "cli"
-        elif name.startswith(("plugin", "hooks-")) or name == "host-missing":
-            scope = text.split(" ", 1)[0]
-        else:
-            continue
+        rows.append((name, text.strip().removeprefix("⚠️").strip()))
+    return rows
+
+
+def row_scope(name: str, text: str) -> Optional[str]:
+    """The target a `status` row reports on, `cli` or a host's name, or None for a row about neither."""
+
+    if name.startswith("cli"):
+        return "cli"
+    if name.startswith(("plugin", "hooks-")) or name in HOST_INSTALL_ROWS | {"host-missing"}:
+        return text.split(" ", 1)[0]
+    return None
+
+
+def release_name(tag: Optional[str]) -> str:
+    return f"the {tag} release" if tag else "the newest release"
+
+
+def unverified(release: str) -> ReleaseCheck:
+    return ReleaseCheck([("unverified", f"could not compare what this upgrade installed with {release} -- "
+                          "run project upgrade status to compare", True)], False)
+
+
+def compare_release(rows: Optional[list[tuple[str, str]]], scopes: set[str], release: str) -> ReleaseCheck:
+    """Compare the `status` rows of each target in `scopes` with the release, `verified` when all match.
+
+    A host that is not installed is not a mismatch.
+    """
+
+    if rows is None:
+        return unverified(release)
+    seen, uncompared, mismatches = set(), False, []
+    for name, text in rows:
+        scope = row_scope(name, text)
         if scope not in scopes:
             continue
         seen.add(scope)
@@ -368,11 +393,57 @@ def check_release(script: Path, environment: dict[str, str], targets: list[str],
         return ReleaseCheck([*mismatches, ("mismatch", f"what this upgrade installed does not match {release} -- "
                                            "run the command each row above names", True)], True)
     if uncompared or seen != scopes:
-        return unchecked
+        return unverified(release)
     return ReleaseCheck([("verified", f"what this upgrade installed matches {release}", False)], False)
 
 
-def run_installer(record: dict, targets: list[str]) -> tuple[int, Optional[ReleaseCheck]]:
+def check_release(script: Path, environment: dict[str, str], targets: list[str],
+                  tag: Optional[str]) -> Optional[ReleaseCheck]:
+    """Compare what the install left with its release, by the released installer's own `status`.
+
+    `status` asks the `project` on PATH for its version, since this process
+    still runs the command the install replaced, and asks each host for its
+    plugins. A target the installer does not install, such as `status`, has
+    nothing to check.
+    """
+
+    scopes = TARGET_SCOPES.get(targets[0] if targets else "all")
+    if scopes is None:
+        return None
+    return compare_release(installer_status(script, environment), scopes, release_name(tag))
+
+
+def current_install(script: Path, environment: dict[str, str], targets: list[str],
+                    tag: Optional[str]) -> Optional[ReleaseCheck]:
+    """A `current` check when the install would change nothing, or None when it would or cannot tell.
+
+    It reads the same `status` as `check_release`, before the install
+    instead of after it. Matching versions are not enough: the installer
+    also moves a host's marketplace off a checkout, adds Claude Code's
+    gh-stack plugin, and for the `all` target installs or upgrades
+    `gh stack`, so a row naming any of these means the install still has
+    work to do.
+    """
+
+    target = targets[0] if targets else "all"
+    scopes = TARGET_SCOPES.get(target)
+    if scopes is None:
+        return None
+    rows = installer_status(script, environment)
+    release = release_name(tag)
+    if rows is None or compare_release(rows, scopes, release).rows[0][0] != "verified":
+        return None
+    for name, text in rows:
+        if name in HOST_INSTALL_ROWS and row_scope(name, text) in scopes:
+            return None
+        if target == "all" and name in STACK_INSTALL_ROWS:
+            return None
+    force = shlex.join(["project", "upgrade", "--force", *targets])
+    return ReleaseCheck([("current", f"what is installed already matches {release}, so nothing was installed -- "
+                          f"run {force} to install it again", False)], False, current=True)
+
+
+def run_installer(record: dict, targets: list[str], skip_current: bool) -> tuple[int, Optional[ReleaseCheck]]:
     """Run the installer from anywhere, with the same targets and output, and check a release install.
 
     Installation belongs to the installer, which already knows how to place
@@ -380,7 +451,9 @@ def run_installer(record: dict, targets: list[str]) -> tuple[int, Optional[Relea
     A checkout install runs the checkout's `install.sh`. Any other install --
     from a release archive or a Git URL -- downloads the released installer
     and runs that, which reinstalls from the newest release without git, and
-    then checks what it installed against that release.
+    then checks what it installed against that release. With `skip_current`,
+    a release install that already matches the release installs nothing,
+    because reinstalling every piece takes minutes and changes nothing.
     """
 
     source = checkout(record)
@@ -395,6 +468,9 @@ def run_installer(record: dict, targets: list[str]) -> tuple[int, Optional[Relea
     with tempfile.TemporaryDirectory(prefix="projector-upgrade-") as scratch:
         script = Path(scratch) / "install.sh"
         fetch_installer(url, script)
+        current = current_install(script, environment, targets, tag) if skip_current else None
+        if current is not None:
+            return 0, current
         chosen = [f"{name}={shlex.quote(environment[name])}" for name in ("PROJECTOR_REPO", "PROJECTOR_REF")
                   if name in environment and environment[name] != os.environ.get(name)]
         print(f"+ curl -fsSL {url} | {' '.join([*chosen, 'bash'])} -s -- {shlex.join(targets)}".rstrip(),
@@ -403,8 +479,13 @@ def run_installer(record: dict, targets: list[str]) -> tuple[int, Optional[Relea
         return code, check_release(script, environment, targets, tag) if code == 0 else None
 
 
-def run_upgrade(targets: list[str]) -> int:
-    """Run the installer, list what it changed in what `init` writes, and say whether it matches the release."""
+def run_upgrade(targets: list[str], force: bool = False) -> int:
+    """Run the installer, list what it changed in what `init` writes, and say whether it matches the release.
+
+    Without `force`, a release install that already matches the release says
+    so and installs nothing. Only the first attempt checks, because a retry
+    follows an install that left a plugin ahead of the release.
+    """
 
     record = install_record()
     # `install.sh cli` rewrites this package under the running interpreter,
@@ -413,7 +494,10 @@ def run_upgrade(targets: list[str]) -> int:
     # after it reaches for a file the reinstall is in the middle of replacing.
     before = init_digests()
     for attempt in range(UPGRADE_RETRIES + 1):
-        code, check = run_installer(record, targets)
+        code, check = run_installer(record, targets, skip_current=not force and attempt == 0)
+        if check is not None and check.current:
+            installer_row(*check.rows[0])
+            return code
         mismatches = {name for name, _, _ in check.rows if name in MISMATCH_ROWS} if check else set()
         if (code != 0 or mismatches != {"plugin-ahead"} or os.environ.get("PROJECTOR_REF")
                 or attempt == UPGRADE_RETRIES):
@@ -756,6 +840,11 @@ def parser() -> argparse.ArgumentParser:
         "target",
         nargs="*",
         help="install.sh target: all (its default), cli, claude, codex, or status",
+    )
+    upgrade.add_argument(
+        "--force",
+        action="store_true",
+        help="install the release again even when what is installed already matches it",
     )
 
     summary_parser = subcommands.add_parser("summary", help="write and publish pull request summaries")
@@ -4162,7 +4251,7 @@ def run(arguments: argparse.Namespace) -> int:
     if arguments.command == "config":
         return run_config(arguments)
     if arguments.command == "upgrade":
-        return run_upgrade(arguments.target)
+        return run_upgrade(arguments.target, arguments.force)
     if arguments.command == "artifact":
         return artifact.run(arguments)
     if arguments.command == "summary":

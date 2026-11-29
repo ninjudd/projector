@@ -2806,7 +2806,7 @@ class UpgradeTests(unittest.TestCase):
 
         self.assertEqual((3, ""), (code, stdout), stderr)
         self.assertEqual(["https://raw.githubusercontent.com/ninjudd/projector/v9.9.9/install.sh"], fetched)
-        self.assertEqual(["all|ref=v9.9.9|repo="], self.runs())
+        self.assertEqual(["status|ref=v9.9.9|repo=", "all|ref=v9.9.9|repo="], self.runs())
         self.assertIn(f"+ curl -fsSL {fetched[0]} | PROJECTOR_REF=v9.9.9 bash -s -- all", stderr)
         self.assertNotIn("warning", stderr)
         self.assertEqual(["api --hostname github.com repos/ninjudd/projector/releases/latest --jq .tag_name"],
@@ -2824,7 +2824,7 @@ class UpgradeTests(unittest.TestCase):
                 _, _, stderr = self.invoke("cli")
 
                 self.assertEqual(["https://raw.githubusercontent.com/ninjudd/projector/v9.9.8/install.sh"], fetched)
-                self.assertEqual(["cli|ref=v9.9.8|repo="], self.runs())
+                self.assertEqual(["status|ref=v9.9.8|repo=", "cli|ref=v9.9.8|repo="], self.runs())
                 self.assertNotIn("warning", stderr)
 
     def test_an_unreadable_release_falls_back_to_v0_with_one_warning(self) -> None:
@@ -2848,7 +2848,7 @@ class UpgradeTests(unittest.TestCase):
 
                 self.assertEqual(3, code, stderr)
                 self.assertEqual([url], fetched)
-                self.assertEqual([f"all|ref=|repo={repository}"], self.runs())
+                self.assertEqual([f"status|ref=|repo={repository}", f"all|ref=|repo={repository}"], self.runs())
                 warnings = [line for line in stderr.splitlines() if line.startswith("warning:")]
                 self.assertEqual(1, len(warnings), stderr)
                 self.assertIn(f"could not read the newest release of {repository or 'ninjudd/projector'} (gh: ",
@@ -2864,7 +2864,7 @@ class UpgradeTests(unittest.TestCase):
         self.invoke("cli")
 
         self.assertEqual(["https://raw.githubusercontent.com/ninjudd/projector/v0.5.7/install.sh"], fetched)
-        self.assertEqual(["cli|ref=v0.5.7|repo="], self.runs())
+        self.assertEqual(["status|ref=v0.5.7|repo=", "cli|ref=v0.5.7|repo="], self.runs())
         self.assertFalse(self.gh_log.exists(), "PROJECTOR_REF names the release, so nothing asks GitHub")
 
     def test_projector_repo_and_a_fork_name_the_repository_to_upgrade_from(self) -> None:
@@ -2884,7 +2884,8 @@ class UpgradeTests(unittest.TestCase):
                 self.invoke("cli")
 
                 self.assertEqual(["https://raw.githubusercontent.com/someone/projector/v9.9.9/install.sh"], fetched)
-                self.assertEqual(["cli|ref=v9.9.9|repo=someone/projector"], self.runs())
+                self.assertEqual(["status|ref=v9.9.9|repo=someone/projector", "cli|ref=v9.9.9|repo=someone/projector"],
+                                 self.runs())
                 self.assertIn("repos/someone/projector/releases/latest", self.gh_log.read_text())
 
     def test_an_installer_url_override_is_the_one_run(self) -> None:
@@ -2896,7 +2897,7 @@ class UpgradeTests(unittest.TestCase):
         code, _, stderr = self.invoke("cli")
 
         self.assertEqual(3, code, stderr)
-        self.assertEqual(["cli|ref=v9.9.9"], self.runs())
+        self.assertEqual(["status|ref=v9.9.9", "cli|ref=v9.9.9"], self.runs())
 
     def test_an_installer_that_cannot_be_fetched_is_named(self) -> None:
         self.installed_from(self.RELEASE)
@@ -3086,13 +3087,20 @@ class UpgradeCheckTests(unittest.TestCase):
         self.patch(mock.patch.object(cli, "fetch_installer",
                                      side_effect=lambda url, target: shutil.copy(installer, target)))
         fakes = {
-            "pipx": "exit 0",
+            "pipx": f'printf "%s\\n" "$*" >> "{self.root}/pipx.log"',
+            # A signed-in gh at the v0.9.0 release that has the `gh stack` extension.
+            "gh-with-stack": f'printf "%s\\n" "$*" >> "{self.gh_log}"\n'
+                             '[ "$*" = "extension list" ] && printf "gh stack\\tgithub/gh-stack\\tv0.2.1\\n" && exit 0\n'
+                             'printf "%s\\n" v0.9.0',
             # The release's manifest, which the installer reads its version from.
             "curl": f'printf "%s\\n" "$*" >> "{self.curl_log}"\n'
                     f'[ -f "{self.state}/release" ] || exit 22\n'
                     f'printf \'{{\\n  "version": "%s"\\n}}\\n\' "$(cat "{self.state}/release")"',
             "project": f'[ "$*" = version ] || exit 2\nprintf "project %s\\n" "$(cat "{self.state}/cli")"',
-            "host-claude": f'[ "$*" = "plugin list --json" ] && cat "{self.state}/claude.json"\nexit 0',
+            "host-claude": f'printf "%s\\n" "$*" >> "{self.root}/claude.log"\n'
+                           f'[ "$*" = "plugin list --json" ] && cat "{self.state}/claude.json"\n'
+                           f'[ "$*" = "plugin marketplace list --json" ] && cat "{self.state}/claude-marketplaces.json"\n'
+                           'exit 0',
             "host-codex": f'[ "$*" = "plugin list --json" ] && cat "{self.state}/codex.json"\nexit 0',
         }
         for name, body in fakes.items():
@@ -3112,26 +3120,35 @@ class UpgradeCheckTests(unittest.TestCase):
             "PROJECTOR_CODEX_COMMAND": str(self.bin / "host-codex"),
         })
 
-    def left(self, *, release: str | None, cli_version: str, plugins: str, hooks: bool = True) -> None:
+    def left(self, *, release: str | None, cli_version: str, plugins: str, hooks: bool = True,
+             claude_gh_stack: bool = True) -> None:
         """The release's version, and what the install leaves: the CLI's version and each host's plugins."""
 
         if release:
             (self.state / "release").write_text(release)
         (self.state / "cli").write_text(cli_version)
-        (self.state / "claude.json").write_text(json.dumps([{"id": "projector@projector", "version": plugins}]))
+        claude = [{"id": "projector@projector", "version": plugins}]
+        if claude_gh_stack:
+            claude.append({"id": "gh-stack@projector", "version": "0.2.1"})
+        (self.state / "claude.json").write_text(json.dumps(claude))
         codex = [{"pluginId": "projector@projector", "version": plugins}]
         if hooks:
             codex.append({"pluginId": "projector-hooks@projector", "version": "1.0.0"})
         (self.state / "codex.json").write_text(json.dumps({"installed": codex}))
 
-    def upgrade(self, *targets: str) -> tuple[int, list[str]]:
-        """Run `upgrade`, and return its status and the rows it printed after the installer's own."""
+    def upgrade(self, *targets: str, force: bool = True) -> tuple[int, list[str]]:
+        """Run `upgrade`, and return its status and the rows it printed after the installer's own.
+
+        The fakes leave what `left` wrote whatever the installer runs, so
+        what is installed already matches what the install leaves. `force`
+        installs it anyway, as the tests of the check after an install need.
+        """
 
         with tempfile.TemporaryFile() as installer_output:
             saved = os.dup(1)
             os.dup2(installer_output.fileno(), 1)
             try:
-                code, stdout, stderr = self.invoke(*targets)
+                code, stdout, stderr = self.invoke(*(["--force"] if force else []), *targets)
             finally:
                 os.dup2(saved, 1)
                 os.close(saved)
@@ -3149,12 +3166,99 @@ class UpgradeCheckTests(unittest.TestCase):
         self.assertIn("https://raw.githubusercontent.com/ninjudd/projector/v0.9.0/.claude-plugin/plugin.json",
                       self.curl_log.read_text())
 
+    def current_release(self) -> None:
+        """Leave what matches the v0.9.0 release installed, `gh stack` included."""
+
+        os.environ["PROJECTOR_GH_COMMAND"] = str(self.bin / "gh-with-stack")
+        self.left(release="0.9.0", cli_version="0.9.0", plugins="0.9.0")
+
+    def installs(self) -> list[str]:
+        """Each `pipx install`, which only installing the CLI runs."""
+
+        log = self.root / "pipx.log"
+        return [run for run in log.read_text().splitlines() if run.startswith("install ")] if log.exists() else []
+
+    def host_commands(self) -> list[str]:
+        log = self.root / "claude.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def test_an_install_that_already_matches_its_release_installs_nothing(self) -> None:
+        # The bug: an upgrade with nothing to change reinstalled the CLI and
+        # every plugin each time, which takes minutes.
+        self.current_release()
+
+        code, rows = self.upgrade(force=False)
+
+        self.assertEqual((0, ["current        what is installed already matches the v0.9.0 release, so nothing "
+                              "was installed -- run project upgrade --force to install it again"]), (code, rows))
+        self.assertEqual([], self.installs())
+        self.assertEqual([], [command for command in self.host_commands() if "--json" not in command
+                              and command != "--version"])
+        # Nothing was installed, so nothing `init` writes can have changed.
+        self.installed.assert_not_called()
+
+    def test_force_installs_a_release_that_already_matches(self) -> None:
+        self.current_release()
+
+        code, rows = self.upgrade("cli")
+
+        self.assertEqual((0, ["verified       what this upgrade installed matches the v0.9.0 release"]), (code, rows))
+        self.assertEqual(1, len(self.installs()))
+
+    def test_a_missing_gh_stack_is_installed_only_by_the_all_target(self) -> None:
+        self.newest_release(gh="v0.9.0")
+        self.left(release="0.9.0", cli_version="0.9.0", plugins="0.9.0")
+
+        code, rows = self.upgrade("cli", force=False)
+
+        # The hint repeats the target, so it installs again what was asked for.
+        self.assertEqual((0, "current", "run project upgrade --force cli to install it again"),
+                         (code, rows[0].split()[0], rows[0].rsplit(" -- ", 1)[1]))
+        self.assertEqual([], self.installs())
+
+        code, rows = self.upgrade("all", force=False)
+
+        self.assertEqual((0, ["verified"]), (code, [row.split()[0] for row in rows]))
+        self.assertEqual(1, len(self.installs()))
+
+    def test_a_marketplace_on_a_checkout_is_moved_although_its_plugin_matches(self) -> None:
+        self.current_release()
+        (self.state / "claude-marketplaces.json").write_text(
+            json.dumps([{"name": "projector", "source": "directory", "path": str(self.root / "old checkout")}]))
+
+        code, rows = self.upgrade("claude", force=False)
+
+        self.assertEqual((0, ["verified"]), (code, [row.split()[0] for row in rows]))
+        self.assertIn("plugin marketplace remove projector", self.host_commands())
+
+        # Codex reads no checkout, so its target still has nothing to do.
+        code, rows = self.upgrade("codex", force=False)
+        self.assertEqual((0, "current"), (code, rows[0].split()[0]))
+
+    def test_a_missing_gh_stack_plugin_is_installed_although_projector_matches(self) -> None:
+        # The bug this guards against: an install that could not add gh-stack
+        # only warned, and every later upgrade then reported nothing to do.
+        self.current_release()
+        self.left(release="0.9.0", cli_version="0.9.0", plugins="0.9.0", claude_gh_stack=False)
+
+        code, rows = self.upgrade("claude", force=False)
+
+        self.assertEqual((0, ["verified"]), (code, [row.split()[0] for row in rows]))
+        self.assertIn("plugin install gh-stack@projector --scope user", self.host_commands())
+
+        # Codex has no gh-stack dependency, so its target still has nothing to do.
+        code, rows = self.upgrade("codex", force=False)
+        self.assertEqual((0, "current"), (code, rows[0].split()[0]))
+
     def test_a_cli_behind_the_release_fails_the_upgrade_and_names_the_fix(self) -> None:
         # The bug: an install that left the previous release's CLI printed success.
         self.newest_release(gh="v0.9.0")
         self.left(release="0.9.0", cli_version="0.8.18", plugins="0.9.0")
 
-        code, rows = self.upgrade()
+        code, rows = self.upgrade(force=False)
+
+        # A stale CLI is what the install is for, so the plugins matching does not skip it.
+        self.assertEqual(1, len(self.installs()))
 
         self.assertEqual((1, [
             "cli-stale      ⚠️  installed 0.8.18, release 0.9.0 -- run project upgrade cli",
