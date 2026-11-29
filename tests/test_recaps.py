@@ -318,6 +318,55 @@ class RecapAttachments(RecapCase):
 
 
 class RecentRecapHistory(RecapCase):
+    def test_replacing_rewriting_or_truncating_the_file_does_not_restore_old_display_metadata(self):
+        for name in ('replaced', 'rewritten', 'truncated'):
+            with self.subTest(name=name):
+                path = self.transcript(name)
+                registered = read_json(self.folder(name) / 'agent.json')
+                registered['name'] = 'Registered session'
+                write_json(self.folder(name) / 'agent.json', registered)
+                directory = self.home / name
+                directory.mkdir()
+                self.append(path, {'type': 'tool', 'content': 'x' * (80 * 1024)},
+                            {'sessionId': name, 'customTitle': 'Renamed task', 'cwd': str(directory)})
+                self.clock.now += 1
+                self.console.tick()
+                self.assertEqual(('Renamed task', str(directory)),
+                                 (self.console.sessions[name].label, self.console.sessions[name].cwd))
+                replacement = json.dumps({'type': 'api-request', 'content': 'x' * (3 * 1024 * 1024)}) + '\n'
+                if name == 'replaced':
+                    candidate = path.with_suffix('.replacement')
+                    candidate.write_text(replacement)
+                    candidate.replace(path)
+                else:
+                    path.write_text('{}\n' if name == 'truncated' else replacement)
+                self.clock.now += 1
+                self.console.tick()
+                self.assertEqual(('Registered session', str(self.home)),
+                                 (self.console.sessions[name].label, self.console.sessions[name].cwd))
+
+    def test_a_tool_only_jump_preserves_a_warm_rename_and_directory_outside_the_header(self):
+        path = self.transcript()
+        directory = self.home / 'renamed-project'
+        directory.mkdir()
+        self.append(path, {'sessionId': 's1', 'customTitle': 'Original task', 'cwd': str(self.home)},
+                    {'type': 'tool', 'content': 'x' * (80 * 1024)},
+                    {'sessionId': 's1', 'customTitle': 'Renamed task', 'cwd': str(directory)})
+        self.console.tick()
+        self.assertEqual(('Renamed task', str(directory)),
+                         (self.console.sessions['s1'].label, self.console.sessions['s1'].cwd))
+        self.append(path, {'type': 'api-request', 'content': 'x' * (3 * 1024 * 1024)})
+        self.clock.now += 1
+        with self.transcript_reads(path) as sizes:
+            self.console.tick()
+            self.assertEqual(('Renamed task', str(directory)),
+                             (self.console.sessions['s1'].label, self.console.sessions['s1'].cwd))
+            self.assertLessEqual(sum(sizes), session_metadata.READ_BYTES + session_metadata.LOOKBACK_BYTES)
+            before = sum(sizes)
+            self.clock.now += 1
+            self.console.tick()
+            self.assertEqual(before, sum(sizes))
+
     def test_tool_heavy_cold_and_jumped_tails_find_own_updates_without_generating(self):
         for name, warm in (('cold-heavy', False), ('jumped-heavy', True)):
             with self.subTest(name=name):

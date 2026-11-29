@@ -241,7 +241,7 @@ class Transcript:
         self.path = path
         self.reader.read(path, "sessionId", keys, self.consume, self.reset)
         if self.reader.jumped and not (self.value.request or self.value.reply or self.value.native):
-            self.reader = MetadataFile(recent=True)
+            self.reader = MetadataFile(recent=True, records=self.reader.records)
             self.reset()
             self.reader.read(path, "sessionId", keys, self.consume, self.reset, limit=LOOKBACK_BYTES)
         self.update_epoch()
