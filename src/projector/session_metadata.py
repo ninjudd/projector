@@ -140,7 +140,10 @@ class Transcript:
             content = message.get("content", [])
             text = content if isinstance(content, str) else "\n".join(
                 block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text")
-            if kind == "user" and (record.get("isMeta") or injected(text)):
+            if kind == "user" and record.get("isMeta"):
+                return
+            if kind == "user" and injected(text):
+                self.value.idle = False
                 return
             if kind == "user" and text:
                 parent = record.get("parentUuid")

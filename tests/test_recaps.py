@@ -45,6 +45,35 @@ class RecapCase(ConsoleCase):
 
 
 class RecapInstructionFiltering(RecapCase):
+    def test_injected_claude_prompts_pause_recaps_but_metadata_does_not_start_a_turn(self):
+        working = 'agent working or completion unknown'
+        for name, text, meta, state, pending in (
+                ('watch', 'PROJECTOR WATCH updated pull request', False, working, False),
+                ('answer', 'ANSWER 3.a', False, working, False),
+                ('command', '<command-message>review</command-message>', False, working, False),
+                ('skill', '<skill>Loaded instructions</skill>', False, working, False),
+                ('metadata', '<skill>Loaded instructions</skill>', True, 'refresh queued', True)):
+            with self.subTest(name=name):
+                path = self.transcript(name)
+                self.exchange(path, name=name)
+                revision = self.source(name).revision
+                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
+                self.assertEqual('refresh queued', result.state)
+                self.append(path, {'sessionId': name, 'uuid': 'injected', 'parentUuid': 'one',
+                                   'type': 'user', 'isMeta': meta, 'message': {'content': text}})
+                self.clock.now += recaps.RENEW
+                current = self.source(name)
+                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
+                self.assertEqual((state, 'Build a clock', revision),
+                                 (result.state, result.text, current.revision))
+                self.assertEqual(pending, read_json(self.folder(name) / 'recap-request.json')['pending'])
+                self.append(path, {'sessionId': name, 'type': 'system', 'subtype': 'turn_duration'})
+                self.clock.now += recaps.RENEW
+                self.source(name)
+                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
+                self.assertEqual('refresh queued', result.state)
+                self.assertTrue(read_json(self.folder(name) / 'recap-request.json')['pending'])
+
     def test_codex_skill_instructions_do_not_replace_the_request_or_enter_recap_history(self):
         path = self.transcript(backend='codex')
         self.append(path, {'type': 'session_meta', 'payload': {'id': 's1', 'source': 'cli'}},
