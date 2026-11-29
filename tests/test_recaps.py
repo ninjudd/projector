@@ -154,6 +154,17 @@ class RecapInstructionFiltering(RecapCase):
 class RecapAttachments(RecapCase):
     image = '<image name=[Image #1] path="/attachments/example.png">image data</image>[Image #1]'
 
+    def test_requests_quoting_attachment_syntax_keep_their_explanation(self):
+        for name, text in (
+                ('prefix', 'Explain the pattern <image name=[Image #1] path= that the recap strips'),
+                ('opening', 'Explain <image name=[Image #1] path="example"> as a literal tag')):
+            with self.subTest(name=name):
+                path = self.transcript(name)
+                self.exchange(path, name=name, prompt=text)
+                source = self.source(name)
+                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
+                self.assertEqual((text, text), (result.text, source.history[0][0]['text']))
+
     def test_image_attachments_keep_the_caption_in_requests_and_recap_history(self):
         prompt = 'Compare this.\n' + self.image + '\nThe labels overlap.'
         for name, backend in (('claude-image', 'claude'), ('codex-image', 'codex')):

@@ -37,9 +37,9 @@ def injected(text: str) -> bool:
 
 
 def without_attachments(text: str) -> str:
-    image = r"<image\s+name=\[Image #(\d+)\]\s+path="
+    image = r"<image\s+name=\[Image #(\d+)\]\s+path=[\"']"
     text = re.sub(image + r"[^>]*>.*?</image>(?:\s*\[Image #\1\])?", " ", text, flags=re.S)
-    return re.sub(image + r".*\Z", " ", text, flags=re.S)
+    return re.sub(image + r"[^>]*\Z", " ", text, flags=re.S)
 
 
 def user_text(text: str) -> str:
