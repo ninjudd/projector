@@ -1,0 +1,87 @@
+{
+ "version": 1,
+ "name": "iOS device registration",
+ "project": "ios",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 677,
+  "title": "Register a new device with the team when building for it",
+  "head": "a7b3ce6a24919b7921d10e58f17a4bf0b6869031",
+  "headRef": "ios-register-devices",
+  "base": "04c5dffd83254b7b353fc515602c89814a931eff",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "<code>project ios build</code> builds a branch's iOS app and installs it on a connected iPhone or iPad. Apple installs an app on a device only when the app's <em>provisioning profile</em>, the signing file Xcode makes for the app, lists that device. A profile can list only devices that are registered with the <em>signing team</em>, the Apple Developer account that signs the app.",
+   "Before this change, <code>build</code> built for the device it installs on, so Xcode added a device the team already had to the profile. It could not add a device the team had never seen. In that case <code>build</code> refused the install and told you to run the app from Xcode once, which registers the device.",
+   "Now a build for a device also passes <code>-allowProvisioningDeviceRegistration</code> to <code>xcodebuild</code>. With that flag, <code>xcodebuild</code> registers a new device with the team before it adds the device to the profile, so the install goes ahead. A build for any device and a <code>--mac</code> build pass no such flag and register nothing. When registration still fails, for example because your role on the team cannot register devices, the error now says so and names the roles that can."
+  ],
+  "cards": [
+   {
+    "id": "review",
+    "title": "Review so far",
+    "html": "<ul class=\"tight\"><li>One Projector review, at <code>a7b3ce6</code>, which found nothing to fix and signed the head off.</li><li>The idea came from a suggestion in the last review of #673, which made <code>build</code> build for the device.</li></ul>"
+   },
+   {
+    "id": "terms",
+    "title": "Terms",
+    "html": "<ul class=\"tight\"><li><b>Provisioning profile</b>: the signing file that lists the devices an app may install on.</li><li><b>Signing team</b>: the Apple Developer account whose certificate signs the app, and which keeps the list of registered devices.</li><li><b>Device slots</b>: the yearly limit on how many devices a team can register.</li></ul>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "build",
+   "title": "Let the device build register the device",
+   "kicker": "One more <code>xcodebuild</code> flag, plus clearer refusals",
+   "intro": [
+    "<code>build</code> now adds <code>-allowProvisioningDeviceRegistration</code> to its <code>xcodebuild build</code> call whenever it builds for a specific device. <code>xcodebuild</code> uses that flag only together with <code>-allowProvisioningUpdates</code>, which <code>build</code> already passes.",
+    "<code>left_out</code> writes the error <code>build</code> and <code>install</code> show when the profile still leaves the device out. It covers two cases. If the app was built for this device, Xcode already tried to register the device and failed, so the error now says to ask the team's Account Holder or an Admin to register it. If the app was built for any device, the error still names the <code>build --device</code> command that fixes it, and now says that this build registers the device too."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "src/projector/ios.py",
+     "note": "Adds the registration flag to device builds and rewrites both refusals in <code>left_out</code>.",
+     "checks": [
+      {
+       "kind": "verify",
+       "text": "<code>device</code> is set only for an install to a device or a <code>--no-install</code> build that names one, never for <code>--mac</code> or a build for any device. The reviewer read <code>target_device</code> and the expression that sets <code>device</code> to confirm this.",
+       "line": 828
+      },
+      {
+       "kind": "context",
+       "text": "This message also appears from <code>project ios install</code> when the kept build was made for the device. A build kept from before this change never tried to register the device, but the advice to build again still fixes it.",
+       "line": 521
+      }
+     ]
+    },
+    {
+     "path": "docs/cli.md",
+     "note": "Describes registration, the cost in yearly device slots, and both refusals."
+    }
+   ]
+  },
+  {
+   "id": "tests",
+   "title": "Model the team's devices in the test stand-in",
+   "kicker": "The stand-in <code>xcodebuild</code> now knows which devices the team has",
+   "intro": [
+    "The tests run <code>build</code> against a stand-in <code>xcodebuild</code> script that changes a JSON scenario file. Before, a <code>registers</code> key decided whether a device build added the device to the profile. Now a <code>team_devices</code> list says which devices the team has. A device build adds the device to the profile when the team has it, or registers it first when the build passes the flag and <code>can_register</code> allows it. A scenario with no <code>team_devices</code> acts as before, so the other tests did not change."
+   ],
+   "checks": [
+    {
+     "kind": "verify",
+     "text": "The reviewer swapped in <code>main</code>'s <code>src/projector/ios.py</code> and ran <code>tests.test_ios</code>. Exactly the three changed tests failed, so they catch a revert of the flag or of the message. At the head, all 42 tests pass."
+    }
+   ],
+   "files": [
+    {
+     "path": "tests/test_ios.py",
+     "note": "Stand-in registration, flag checks on each kind of build, and tests for a new device and for a device registration fails for."
+    }
+   ]
+  }
+ ]
+}

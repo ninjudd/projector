@@ -1,0 +1,137 @@
+diff --git a/docs/cli.md b/docs/cli.md
+index f52b7088..f4a11853 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -5532,12 +5532,20 @@ a locked device before it opens the app.
+ `build` builds for the device it installs on, or the one a device option
+ names with `--no-install`, so Xcode's automatic signing adds a device that
+ the app's provisioning profile lacks, such as one added to the team after
+-the profile was made. With `--no-install` and no device option, it builds
+-for any device, which signs with the profile Xcode already has. Before
+-`build` or `install` puts an app on a device, it checks that the app's
+-profile includes the device. When it does not, the command refuses the
+-install, because `devicectl` would fail with only
+-`ApplicationVerificationFailed`, and names the `build` that adds the device. When `devicectl` times out waiting
++the profile was made. A build for a device also passes
++`-allowProvisioningDeviceRegistration`, so a device the signing team has
++never seen is registered with the team first, as Xcode does when you run
++the app on it. Each registration uses one of the team's yearly device
++slots. With `--no-install` and no device option, it builds for any device,
++which signs with the profile Xcode already has and registers nothing.
++Before `build` or `install` puts an app on a device, it checks that the
++app's profile includes the device. When it does not, the command refuses
++the install, because `devicectl` would fail with only
++`ApplicationVerificationFailed`. For a build made for any device, the error
++names the `build` that adds the device. For a build made for the device,
++the error says that Xcode could not register it, as when your role on the
++team cannot register devices, and that the team's Account Holder or an
++Admin can. When `devicectl` times out waiting
+ for CoreDevice, which can happen right after you log in, update Xcode, or
+ connect a device for the first time, the error says to run the command again
+ in a minute, and to run `killall CoreDeviceService` if it keeps timing out.
+diff --git a/src/projector/ios.py b/src/projector/ios.py
+index 6c1c853b..fad64872 100644
+--- a/src/projector/ios.py
++++ b/src/projector/ios.py
+@@ -518,11 +518,12 @@ def provisioned(app: Path) -> Optional[list[str]]:
+ def left_out(device: Device, kept: Kept) -> str:
+     if kept.record.get("device") == device.udid:
+         return (f"{kept.described} was built for {device.name}, but its provisioning profile still leaves the "
+-                f"device out, so the install would fail. Run the app on it once from Xcode, which registers the "
+-                f"device with the signing team, then build again")
++                f"device out, so the install would fail: Xcode could not register the device with the signing "
++                f"team, as when your role on the team cannot register devices. Ask the team's Account Holder or "
++                f"an Admin to register it, or sign in to Xcode as one, then build again")
+     return (f"{kept.described} was signed with a provisioning profile that leaves out {device.name}, so the "
+             f"install would fail. Run `project ios build {kept.record['target']} --device {device.udid}`: a build "
+-            f"for the device has Xcode add it to the profile")
++            f"for the device has Xcode register it with the team and add it to the profile")
+ 
+ 
+ def install_on(device: Device, kept: Kept) -> None:
+@@ -823,8 +824,11 @@ def build(checkout: Path, text: str, *, app: Optional[str], project_setting: Opt
+         commit = review.git("-C", str(state.worktree), "log", "-1", "--format=%h %s")
+         built_for = " for this Mac" if mac else f" for {device.name}" if device else ""
+         print(f"Building {scheme}{built_for} from {target.branch} at {commit}", flush=True)
++        # A device the team has never seen gets registered with it, as Xcode does when it runs the app there.
++        register = ["-allowProvisioningDeviceRegistration"] if device else []
+         run_build(["xcodebuild", "build", *project_args(project), "-scheme", scheme, "-destination", destination,
+-                   "-derivedDataPath", str(state.derived), "-allowProvisioningUpdates"], state.log, verbose)
++                   "-derivedDataPath", str(state.derived), "-allowProvisioningUpdates", *register], state.log,
++                  verbose)
+         kept = keep(state, name, scheme, target, sha, product, mac, device)
+         if not install:
+             return
+diff --git a/tests/test_ios.py b/tests/test_ios.py
+index e5eb9d75..22ba2a1b 100644
+--- a/tests/test_ios.py
++++ b/tests/test_ios.py
+@@ -100,13 +100,18 @@ def pop(key, default):
+         if scenario.get("build_status", 0) == 0:
+             app = products / "MyApp.app"
+             app.mkdir(parents=True, exist_ok=True)
+-            # Like Xcode's automatic signing, a build for one device adds it to the team's profile, and a build
++            # Like Xcode's automatic signing, a build for one device adds it to the team's profile when the team
++            # has it, or registers it first when the build allows that and the account's role can, and a build
+             # for any device signs with the profile as it stands.
+             destination = option("-destination")
+-            if destination.startswith("id=") and scenario.get("registers", True) \
+-                    and destination[3:] not in scenario["profile_devices"]:
+-                scenario["profile_devices"].append(destination[3:])
+-                scenario_path.write_text(json.dumps(scenario))
++            udid = destination[3:] if destination.startswith("id=") else None
++            team = scenario.get("team_devices")
++            if udid and team is not None and udid not in team and "-allowProvisioningDeviceRegistration" in args \
++                    and scenario.get("can_register", True):
++                team.append(udid)
++            if udid and (team is None or udid in team) and udid not in scenario["profile_devices"]:
++                scenario["profile_devices"].append(udid)
++            scenario_path.write_text(json.dumps(scenario))
+             if "macOS" not in destination:
+                 (app / "embedded.mobileprovision").write_bytes(
+                     plistlib.dumps({"ProvisionedDevices": scenario["profile_devices"]}))
+@@ -439,6 +444,8 @@ def test_a_build_for_a_device_is_built_for_that_device_and_any_other_build_for_a
+ 
+         self.assertEqual(["id=PHONE-UDID", "id=TABLET-UDID", ios.DEVICE_DESTINATION],
+                          [build[build.index("-destination") + 1] for build in self.builds()])
++        self.assertEqual([True, True, False],
++                         ["-allowProvisioningDeviceRegistration" in build for build in self.builds()])
+ 
+     def test_a_device_newer_than_the_profile_gets_the_build_because_the_build_adds_it(self) -> None:
+         self.scenario({"profile_devices": []})
+@@ -461,15 +468,24 @@ def test_a_kept_build_whose_profile_leaves_the_device_out_is_refused_with_the_bu
+         self.succeeds("build", "feature", "--device", "PHONE-UDID")
+         self.assertEqual([("PHONE-UDID", sha)], self.installed())
+ 
+-    def test_a_device_the_build_for_it_could_not_add_is_refused_with_how_to_register_it(self) -> None:
+-        self.scenario({"profile_devices": [], "registers": False})
++    def test_a_device_the_team_has_never_seen_is_registered_by_the_build_for_it(self) -> None:
++        self.scenario({"profile_devices": [], "team_devices": []})
++        sha = self.push("feature", "first")
++
++        self.succeeds("build", "feature")
++
++        self.assertEqual([("PHONE-UDID", sha)], self.installed())
++
++    def test_a_device_the_build_for_it_could_not_register_is_refused_with_who_can_register_it(self) -> None:
++        self.scenario({"profile_devices": [], "team_devices": [], "can_register": False})
+         self.push("feature", "first")
+ 
+         code, _, err = self.project("build", "feature")
+ 
+         self.assertEqual(1, code)
+         self.assertIn("was built for Pat's iPhone", err)
+-        self.assertIn("Run the app on it once from Xcode", err)
++        self.assertIn("Xcode could not register the device", err)
++        self.assertIn("Account Holder or an Admin", err)
+         self.assertEqual([], [call for call in self.calls("xcrun") if "install" in call])
+ 
+     def test_ipad_picks_the_connected_ipad_beside_a_connected_iphone(self) -> None:
+@@ -564,6 +580,7 @@ def test_mac_quits_the_running_copy_and_opens_a_wrapper(self) -> None:
+ 
+         build = self.builds()[0]
+         self.assertEqual(ios.MAC_DESTINATION, build[build.index("-destination") + 1])
++        self.assertNotIn("-allowProvisioningDeviceRegistration", build)
+         self.assertTrue(any("tell application id (item 1 of argv) to quit" in call
+                             for call in self.calls("osascript")))
+         wrapper = self.state / "mac" / "MyApp.app"
