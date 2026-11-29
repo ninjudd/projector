@@ -3995,6 +3995,17 @@ def set_app_key(repo: str, slug: str, listed: set[str]) -> None:
         print(f"project: set {ci.APP_KEY}; delete {source} now that the secret holds it", file=sys.stderr)
 
 
+def shared_secrets(repo: str) -> set[str]:
+    """The names of the organization secrets that `repo`'s workflows can read, which `gh secret list --repo`
+    leaves out. A repository a person owns has none, and an account that may not read them finds none, so a
+    failure reads as none rather than stopping `init`."""
+    try:
+        return set(summary.gh("api", f"repos/{repo}/actions/organization-secrets", "--paginate", "--jq",
+                              ".secrets[].name").split())
+    except summary.SummaryError:
+        return set()
+
+
 def set_ci_secrets(repo: str, agents: dict[str, str], kind: Optional[str], app: Optional[str] = None) -> None:
     """Report each agent's credential secret, and the app's private key when `app` names one, and at a terminal
     have `gh` set a missing one, so the workflow can start the agent and post as the app. A `runner` kind sets
@@ -4016,14 +4027,22 @@ def set_ci_secrets(repo: str, agents: dict[str, str], kind: Optional[str], app: 
         print(f"project: could not list {repo}'s secrets: {error}; setting a secret takes admin access, so an admin "
               f"of {repo} can run {', '.join(f'`{c}`' for c in commands)}", file=sys.stderr)
         return
+    # A workflow reads a repository secret in place of an organization secret of the same name, so both count as
+    # set, and a repository copy hides the organization's.
+    shared = shared_secrets(repo)
+    read = {secret for agent in wanted for secret in ci.CREDENTIALS[agent].values()} | ({ci.APP_KEY} if app else set())
+    for name in sorted(listed & shared & read):
+        print(f"project: {name} is set for {repo} and by its organization, and the workflow reads {repo}'s; run "
+              f"`gh secret delete {name} --repo {repo}` to use the organization's", file=sys.stderr)
     for agent, name in wanted.items():
-        present = [secret for secret in ci.CREDENTIALS[agent].values() if secret in listed]
+        present = [secret for secret in ci.CREDENTIALS[agent].values() if secret in listed | shared]
         command = f"gh secret set {name} --repo {repo}"
         if len(present) > 1:
             print(f"project: both {' and '.join(present)} are set, so the {agent} review refuses to start; delete "
                   "the one you do not mean to use", file=sys.stderr)
         elif present:
-            print(f"project: {present[0]} is set for the {agent} review", file=sys.stderr)
+            source = "" if present[0] in listed else " by the organization"
+            print(f"project: {present[0]} is set for the {agent} review{source}", file=sys.stderr)
         elif not sys.stdin.isatty():
             print(f"project: the {agent} review needs {name}; {ci.WHERE[name]}, with `{command}`", file=sys.stderr)
         else:
@@ -4041,7 +4060,7 @@ def set_ci_secrets(repo: str, agents: dict[str, str], kind: Optional[str], app: 
                 print(f"project: could not set {name}; setting a secret takes admin access, so an admin of {repo} "
                       f"can run `{command}`", file=sys.stderr)
     if app:
-        set_app_key(repo, app, listed)
+        set_app_key(repo, app, listed | shared)
 
 
 def write_clean_workflow(root: Path) -> FileAction:
