@@ -1,0 +1,111 @@
+{
+ "version": 1,
+ "name": "Skip a current upgrade",
+ "project": "",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 675,
+  "title": "Skip an upgrade when the release is already installed",
+  "head": "f44f0475310725e95610f1db18bf4598dc637bd1",
+  "headRef": "upgrade-skip-current",
+  "base": "e12de5af972deeced5ced01c2d80a344dbea7263",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "<code>project upgrade</code> reinstalls Projector from its newest release: the CLI through <code>pipx</code>, and the plugin in Claude Code and Codex. It does that by downloading the release's <code>install.sh</code> and running it. Before this change it reinstalled everything on every run, even when the newest release was already installed, which takes tens of seconds and sometimes minutes.",
+   "Now a release install asks the downloaded installer's <code>status</code> first. When every target the upgrade names already matches the release, and nothing else the installer fixes is outstanding, <code>upgrade</code> prints one <code>current</code> row, installs nothing, and exits 0. <code>--force</code> installs anyway. A checkout install is never skipped.",
+   "Matching versions are not the whole test. The installer also moves a host's marketplace off a local checkout (<code>from-checkout</code>), adds Claude Code's <code>gh-stack</code> plugin, and for the <code>all</code> target installs or upgrades the <code>gh stack</code> extension. Each of these rows blocks the skip. <code>status</code> never reported the <code>gh-stack</code> plugin, so the change adds a <code>deps</code> row and a <code>deps-absent</code> warning for it."
+  ],
+  "cards": [
+   {
+    "id": "terms",
+    "title": "Terms",
+    "html": "<ul class=\"tight\"><li><b>Release install</b>: a CLI installed from a release archive or Git URL, which <code>upgrade</code> updates by downloading that release's installer.</li><li><b>Target</b>: what <code>install.sh</code> installs, <code>all</code>, <code>cli</code>, <code>claude</code>, <code>codex</code>, or <code>status</code>.</li><li><b>Row</b>: one line of the installer's output, a name such as <code>plugin-current</code> and its text.</li><li><b>Scope</b>: which target a row reports on, <code>cli</code> or a host.</li></ul>"
+   },
+   {
+    "id": "review",
+    "title": "Review so far",
+    "html": "<p>One review, at <code>f44f047</code>, requested changes with one P2 finding: an upgrade of a host that is not installed now reports <code>current</code> and exits 0 where the installer would fail with exit 69.</p>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "status",
+   "title": "The installer reports the gh-stack plugin",
+   "kicker": "A new status row for Claude Code's gh-stack plugin",
+   "intro": [
+    "Projector's Claude Code plugin fails to load without the <code>gh-stack@projector</code> plugin, but the installer only warns when it cannot add it. Until now every upgrade reinstalled and so retried it. Once upgrades can skip, a missing plugin needs a row of its own so the skip can see it.",
+    "<code>report_claude_gh_stack</code> prints <code>deps</code> with the plugin's version, or the warning <code>deps-absent</code>, but only when Claude Code runs and Projector is installed in it."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "install.sh",
+     "note": "Adds <code>report_claude_gh_stack</code> and calls it from <code>show_status</code>.",
+     "checks": [
+      {
+       "kind": "context",
+       "text": "Codex's <code>gh-stack@projector</code> plugin, which <code>install_codex</code> also only warns about, gets no row, so the skip never retries it on an upgrade to the release already installed. Projector works in Codex without it.",
+       "line": 598
+      }
+     ]
+    },
+    {
+     "path": "tests/test_install.py",
+     "collapsed": true
+    }
+   ]
+  },
+  {
+   "id": "skip",
+   "title": "Upgrade checks before it installs",
+   "kicker": "The skip, the --force flag, and the refactored release comparison",
+   "intro": [
+    "The comparison that <code>check_release</code> ran inline after an install is split into <code>installer_status</code>, which runs <code>status</code> and returns its rows with any <code>⚠️</code> marker stripped, <code>row_scope</code>, which names the target a row is about, and <code>compare_release</code>, which says <code>verified</code>, <code>mismatch</code>, or <code>unverified</code>.",
+    "<code>current_install</code> runs the same comparison before the install. It skips only when the comparison says <code>verified</code> and no <code>from-checkout</code> or <code>deps-absent</code> row names a targeted host, and, for <code>all</code>, no <code>stack-absent</code> or <code>stack-stale</code> row is present. <code>run_upgrade</code> checks only on the first attempt, so the <code>plugin-ahead</code> retries still install."
+   ],
+   "checks": [
+    {
+     "kind": "verify",
+     "text": "The review gate passed at <code>f44f047</code>: the plugin validators, <code>claude plugin test .</code>, and <code>git diff --check</code> ran in a scratch worktree, and the <code>check</code> job, which runs the test suite, passed."
+    }
+   ],
+   "files": [
+    {
+     "path": "src/projector/cli.py",
+     "note": "Adds <code>current_install</code>, the <code>--force</code> flag, and the split of <code>check_release</code>.",
+     "checks": [
+      {
+       "kind": "flag",
+       "line": 434,
+       "text": "<code>compare_release</code> counts a <code>host-missing</code> row as a matching scope, so <code>project upgrade codex</code> without Codex, or <code>project upgrade</code> with neither host, now prints <code>current</code> and exits 0 where the installer fails with exit 69. Reproduced with the test fakes."
+      }
+     ]
+    },
+    {
+     "path": "tests/test_projector.py",
+     "collapsed": true
+    }
+   ]
+  },
+  {
+   "id": "docs",
+   "title": "Documentation",
+   "kicker": "How upgrade skips, and the new status rows",
+   "intro": [
+    "<code>docs/cli.md</code> gains a section on skipping a current install, and <code>docs/plugins.md</code> describes the <code>deps</code> and <code>deps-absent</code> rows."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "docs/cli.md"
+    },
+    {
+     "path": "docs/plugins.md"
+    }
+   ]
+  }
+ ]
+}
