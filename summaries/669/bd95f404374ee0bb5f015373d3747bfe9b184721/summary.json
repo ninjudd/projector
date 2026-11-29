@@ -1,0 +1,143 @@
+{
+ "version": 1,
+ "name": "Recap tails and markup filtering",
+ "project": "console/recaps",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 669,
+  "title": "Read recent transcript tails and filter recap markup",
+  "head": "bd95f404374ee0bb5f015373d3747bfe9b184721",
+  "headRef": "console-recap-markup",
+  "base": "ea5923424ecc06411f1da91327308e252cd46de7",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "The Projector console describes each agent session in one line. That line is a <b>recap</b>, a short summary of the conversation that Claude Code saved or that Projector generated. Before the first recap exists, it is the session's latest user request. Projector builds both from the session's <b>transcript</b>, the file of JSON records that Claude Code or Codex appends to as the conversation goes.",
+   "This pull request fixes two problems with that line.",
+   "<ol><li><b>Host markup leaked into it.</b> Hosts write more than the person's words into the transcript as user records: skill instructions, image attachments, task notifications, slash-command output. A description could turn into a skill's XML or an image's file path. A new filter, <code>without_markup</code>, removes every tagged block and its contents while keeping the plain text around it. Text that is only markup now counts as injected.</li><li><b>A cold console replayed old history.</b> A console that started on a long session read its transcript from the beginning, 256 KiB per pass, so the row showed old requests and recaps one checkpoint at a time. The reader now jumps to the recent end of the file, reads a small header sample for identity, and keeps at most eight recent exchanges. When that 256 KiB window holds only tool data, the reader looks back once more, reading at most 2 MiB.</li></ol>",
+   "To let a cached recap survive a different starting point in the file, a completed exchange's <b>revision</b>, the id a recap is cached against, is now a hash of the session identity, the exchange's last record, and its text, rather than a chain over all earlier history.",
+   "Before the first recap, the row shows the latest request. When the request is outside the tail, it shows the agent's latest visible update, labeled <code>latest agent update</code>, even while the agent is still working. Generation still waits for a completed exchange."
+  ],
+  "cards": [
+   {
+    "id": "terms",
+    "title": "Terms",
+    "html": "<ul class=\"tight\"><li><b>Injected record</b>: a user-role transcript record that the host or Projector wrote, not the person.</li><li><b>Native recap</b>: a summary Claude Code saved in its transcript as an <code>away_summary</code> record.</li><li><b>Generated recap</b>: a summary Projector asks the session's model for, cached in <code>recap.json</code>.</li><li><b>Revision</b>: the id of one completed exchange; a cached recap is valid only while its revision is among the transcript's.</li><li><b>Tail</b>: the recent end of the transcript that a cold read starts from.</li><li><b>Rewind</b>: clearing the recap history when the transcript branches, such as after an edited earlier message.</li><li><b>Lookback</b>: the one extra read, of at most 2 MiB, that a cold or jumped read makes when its window has no request, agent update, or native recap.</li></ul>"
+   },
+   {
+    "id": "review",
+    "title": "Review state",
+    "html": "<ul class=\"tight\"><li>Earlier rounds fixed an injected Claude prompt leaving the session idle, a truncated-attachment rule, and a prompt after a skipped record wiping the recap history. All of those threads are resolved.</li><li><code>bd95f40</code> adds the lookback and the agent-update preview. Its review opened one finding: the lookback drops the session titles the reader had collected, so a session renamed mid-transcript can lose its label.</li><li>The gate passed at <code>bd95f40</code>: plugin validation, 270 hook tests, the whitespace check, and CI <code>check</code>.</li></ul>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "filter",
+   "title": "Strip markup and read the recent tail",
+   "kicker": "The markup filter, the injection test, and the transcript reader",
+   "intro": [
+    "<code>without_markup</code> walks the tags in a text. A closing tag removes everything back to its matching opening tag, including nested tags, so a block's payload such as a task id or a file path disappears. An opening tag with no closer is removed by itself, so the explanation after it stays. A lone opening tag cut off after a quoted attribute leaves nothing, and <code>[Image #N]</code> labels go too. <code>injected</code> keeps its plain-text prefixes, such as <code>PROJECTOR WATCH</code>, and treats any text that is only markup as injected, which replaces the earlier list of known tag names.",
+    "<code>MetadataFile(recent=True)</code>, used only by <code>Transcript</code>, jumps to the tail whenever more than the read budget is left to read, on a cold start or after a large append. It reads up to 64 KiB from the start of the file as a header, passes only <code>session_meta</code> records from it to the transcript, and starts the tail at the first whole line. The conversation is reset at the jump, so the history holds only what the tail shows.",
+    "Because a tail can start mid-turn, an assistant reply now counts without a request before it, and a Codex transcript is not ready until its <code>session_meta</code> record names the session. The Claude branch check changed too. The reader keeps a set, <code>parents</code>, holding the last visible message and every record it skipped after it, such as metadata, system records, and slash-command output. A prompt rewinds only when its parent is outside that set, so a prompt after <code>/model</code> continues the conversation, while one that answers an earlier message starts a new branch.",
+    "<code>Transcript.read</code> now does the lookback. When a read jumped and left no request, agent update, or native recap, it replaces the reader with a new <code>MetadataFile</code> and reads again with a 2 MiB budget. <code>MetadataFile.read</code> takes the budget as <code>limit</code> and reports a jump in <code>jumped</code>, which it clears on every call, so an unchanged file never triggers a second lookback. The Claude title pass in <code>SessionMetadata.read</code> now goes through <code>Transcript.read</code> too, so titles come from whichever reader ran last. <code>answer</code> also keeps the latest visible assistant text in <code>Conversation.reply</code>, and a peer message that starts <code>Another Claude session sent a message:</code> counts as injected."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "src/projector/session_metadata.py",
+     "note": "Adds <code>without_markup</code>, rewrites <code>injected</code>, and teaches the transcript reader to start from the recent tail, with one capped lookback.",
+     "checks": [
+      {
+       "kind": "context",
+       "line": 149,
+       "text": "The revision no longer chains over earlier exchanges, so the same exchange hashes the same whatever tail window the reader starts from. That is what lets a cached recap survive a restart."
+      },
+      {
+       "kind": "verify",
+       "line": 172,
+       "text": "An injected Claude prompt still marks the session as working before it returns. The subtests of <code>test_injected_claude_prompts_pause_recaps_but_metadata_does_not_start_a_turn</code>, now including a task notification, pass."
+      },
+      {
+       "kind": "verify",
+       "line": 179,
+       "text": "A prompt whose parent is a skipped metadata, <code>turn_duration</code>, or slash-command record keeps both completed exchanges and the cached recap, and one whose parent is an earlier visible message or an older skipped record rewinds. <code>test_skipped_parent_records_do_not_rewind_completed_history</code> and <code>test_an_earlier_or_outside_parent_invalidates_recaps_from_an_abandoned_branch</code> cover both, and they pass."
+      },
+      {
+       "kind": "verify",
+       "line": 291,
+       "text": "The header sample, the byte that decides whether the tail starts mid-line, the anchor check, and the tail add up to <code>READ_BYTES</code>, and the header and tail cannot overlap. <code>test_cold_consoles_start_with_recent_turns_within_the_read_budget</code> counts the bytes read for Claude and Codex, and it passes."
+      },
+      {
+       "kind": "context",
+       "line": 291,
+       "text": "For a Claude transcript the header sample feeds nothing, because only a Codex <code>session_meta</code> record is taken from it, so a Claude tail jump reads about 192 KiB of recent records rather than 256 KiB."
+      },
+      {
+       "kind": "verify",
+       "line": 289,
+       "text": "A lookback runs at most once per pass. <code>jumped</code> is cleared before the unchanged-file early return, and the two reads total 256 KiB plus 2 MiB. <code>test_a_tool_only_lookback_stops_at_the_cap_and_preserves_the_registered_fallback</code> counts the bytes, and the review's gate passed."
+      },
+      {
+       "kind": "flag",
+       "line": 244,
+       "text": "Open review finding: the lookback replaces <code>self.reader</code> with a fresh <code>MetadataFile</code>, which drops the <code>customTitle</code>, <code>aiTitle</code>, and <code>agentName</code> the warm reader had collected. A session renamed after its first 64 KiB, followed by a 3 MiB tool-only append, keeps its label at <code>95ed812</code> but shows <code>Unnamed session</code> here. Carrying <code>records</code> into the new reader fixes it."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "recaps",
+   "title": "Use the filter in recaps and fallbacks",
+   "kicker": "Generated output, cached recaps, registered summaries, and the reply fallback",
+   "intro": [
+    "<code>output</code> and <code>valid</code> now run <code>without_markup</code> on a recap's summary and next action, so a generated or cached recap that holds any markup is rejected or regenerated. The registered summary that generic processes show goes through <code>visible</code>, which now applies the same filter.",
+    "When the tail holds no request, <code>Recaps.read</code> shows the agent's latest visible update from <code>Conversation.reply</code> and labels its source <code>latest agent update</code>, even mid-turn. A managed session, which sets no <code>reply</code>, still falls back to the last completed reply, labeled <code>latest reply</code>. A preview never queues generation, because <code>pending</code> still needs a completed revision and an idle session."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "src/projector/recaps.py",
+     "note": "Swaps the attachment filter for <code>without_markup</code> and adds the agent-update and reply fallbacks.",
+     "checks": [
+      {
+       "kind": "context",
+       "line": 181,
+       "text": "The request always wins, so the agent update shows only when the request is outside the tail. <code>rewind</code> clears <code>reply</code> with the request."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tests-docs",
+   "title": "Tests and documentation",
+   "kicker": "Synthetic transcripts, a startup check in the performance script, and the session-list docs",
+   "intro": [
+    "<code>RecapInstructionFiltering</code> and <code>RecapAttachments</code> cover nested unknown tags, task notifications, captions around attachments, saved recaps that hold markup, and quoted or cut-off tags. <code>RecentRecapHistory</code> builds Claude and Codex transcripts with megabytes of old records and checks that the first read shows the latest turn within the budget, that a cached recap survives a different tail, and that a large append jumps ahead. <code>tests/recap_performance.py</code> now also asserts that the first pass shows the current description and reports its time and bytes read.",
+    "<code>test_tool_heavy_cold_and_jumped_tails_find_own_updates_without_generating</code> buries the agent's update behind 1.5 MiB of tool data and a peer message, and checks that the preview shows without queuing generation, within 2.25 MiB. The performance script adds an 11.5 MiB tool-heavy transcript and keeps every other transcript within the 256 KiB budget."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "tests/test_recaps.py",
+     "note": "Adds the markup, attachment, and recent-tail tests."
+    },
+    {
+     "path": "tests/recap_performance.py",
+     "note": "Asserts the first pass is current and reports startup time and bytes."
+    },
+    {
+     "path": "docs/cli.md",
+     "note": "Describes the markup filter, the agent-update preview, the lookback, and the read budgets."
+    },
+    {
+     "path": "docs/agents.md",
+     "note": "Says the same in the agents guide."
+    }
+   ]
+  }
+ ]
+}
