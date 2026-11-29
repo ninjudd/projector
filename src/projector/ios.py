@@ -518,11 +518,12 @@ def provisioned(app: Path) -> Optional[list[str]]:
 def left_out(device: Device, kept: Kept) -> str:
     if kept.record.get("device") == device.udid:
         return (f"{kept.described} was built for {device.name}, but its provisioning profile still leaves the "
-                f"device out, so the install would fail. Run the app on it once from Xcode, which registers the "
-                f"device with the signing team, then build again")
+                f"device out, so the install would fail: Xcode could not register the device with the signing "
+                f"team, as when your role on the team cannot register devices. Ask the team's Account Holder or "
+                f"an Admin to register it, or sign in to Xcode as one, then build again")
     return (f"{kept.described} was signed with a provisioning profile that leaves out {device.name}, so the "
             f"install would fail. Run `project ios build {kept.record['target']} --device {device.udid}`: a build "
-            f"for the device has Xcode add it to the profile")
+            f"for the device has Xcode register it with the team and add it to the profile")
 
 
 def install_on(device: Device, kept: Kept) -> None:
@@ -823,8 +824,11 @@ def build(checkout: Path, text: str, *, app: Optional[str], project_setting: Opt
         commit = review.git("-C", str(state.worktree), "log", "-1", "--format=%h %s")
         built_for = " for this Mac" if mac else f" for {device.name}" if device else ""
         print(f"Building {scheme}{built_for} from {target.branch} at {commit}", flush=True)
+        # A device the team has never seen gets registered with it, as Xcode does when it runs the app there.
+        register = ["-allowProvisioningDeviceRegistration"] if device else []
         run_build(["xcodebuild", "build", *project_args(project), "-scheme", scheme, "-destination", destination,
-                   "-derivedDataPath", str(state.derived), "-allowProvisioningUpdates"], state.log, verbose)
+                   "-derivedDataPath", str(state.derived), "-allowProvisioningUpdates", *register], state.log,
+                  verbose)
         kept = keep(state, name, scheme, target, sha, product, mac, device)
         if not install:
             return

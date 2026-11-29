@@ -100,13 +100,18 @@ if name == "xcodebuild":
         if scenario.get("build_status", 0) == 0:
             app = products / "MyApp.app"
             app.mkdir(parents=True, exist_ok=True)
-            # Like Xcode's automatic signing, a build for one device adds it to the team's profile, and a build
+            # Like Xcode's automatic signing, a build for one device adds it to the team's profile when the team
+            # has it, or registers it first when the build allows that and the account's role can, and a build
             # for any device signs with the profile as it stands.
             destination = option("-destination")
-            if destination.startswith("id=") and scenario.get("registers", True) \
-                    and destination[3:] not in scenario["profile_devices"]:
-                scenario["profile_devices"].append(destination[3:])
-                scenario_path.write_text(json.dumps(scenario))
+            udid = destination[3:] if destination.startswith("id=") else None
+            team = scenario.get("team_devices")
+            if udid and team is not None and udid not in team and "-allowProvisioningDeviceRegistration" in args \
+                    and scenario.get("can_register", True):
+                team.append(udid)
+            if udid and (team is None or udid in team) and udid not in scenario["profile_devices"]:
+                scenario["profile_devices"].append(udid)
+            scenario_path.write_text(json.dumps(scenario))
             if "macOS" not in destination:
                 (app / "embedded.mobileprovision").write_bytes(
                     plistlib.dumps({"ProvisionedDevices": scenario["profile_devices"]}))
@@ -439,6 +444,8 @@ class DeviceTests(IosCase):
 
         self.assertEqual(["id=PHONE-UDID", "id=TABLET-UDID", ios.DEVICE_DESTINATION],
                          [build[build.index("-destination") + 1] for build in self.builds()])
+        self.assertEqual([True, True, False],
+                         ["-allowProvisioningDeviceRegistration" in build for build in self.builds()])
 
     def test_a_device_newer_than_the_profile_gets_the_build_because_the_build_adds_it(self) -> None:
         self.scenario({"profile_devices": []})
@@ -461,15 +468,24 @@ class DeviceTests(IosCase):
         self.succeeds("build", "feature", "--device", "PHONE-UDID")
         self.assertEqual([("PHONE-UDID", sha)], self.installed())
 
-    def test_a_device_the_build_for_it_could_not_add_is_refused_with_how_to_register_it(self) -> None:
-        self.scenario({"profile_devices": [], "registers": False})
+    def test_a_device_the_team_has_never_seen_is_registered_by_the_build_for_it(self) -> None:
+        self.scenario({"profile_devices": [], "team_devices": []})
+        sha = self.push("feature", "first")
+
+        self.succeeds("build", "feature")
+
+        self.assertEqual([("PHONE-UDID", sha)], self.installed())
+
+    def test_a_device_the_build_for_it_could_not_register_is_refused_with_who_can_register_it(self) -> None:
+        self.scenario({"profile_devices": [], "team_devices": [], "can_register": False})
         self.push("feature", "first")
 
         code, _, err = self.project("build", "feature")
 
         self.assertEqual(1, code)
         self.assertIn("was built for Pat's iPhone", err)
-        self.assertIn("Run the app on it once from Xcode", err)
+        self.assertIn("Xcode could not register the device", err)
+        self.assertIn("Account Holder or an Admin", err)
         self.assertEqual([], [call for call in self.calls("xcrun") if "install" in call])
 
     def test_ipad_picks_the_connected_ipad_beside_a_connected_iphone(self) -> None:
@@ -564,6 +580,7 @@ class LaunchTests(IosCase):
 
         build = self.builds()[0]
         self.assertEqual(ios.MAC_DESTINATION, build[build.index("-destination") + 1])
+        self.assertNotIn("-allowProvisioningDeviceRegistration", build)
         self.assertTrue(any("tell application id (item 1 of argv) to quit" in call
                             for call in self.calls("osascript")))
         wrapper = self.state / "mac" / "MyApp.app"

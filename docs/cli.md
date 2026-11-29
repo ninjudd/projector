@@ -5532,12 +5532,20 @@ a locked device before it opens the app.
 `build` builds for the device it installs on, or the one a device option
 names with `--no-install`, so Xcode's automatic signing adds a device that
 the app's provisioning profile lacks, such as one added to the team after
-the profile was made. With `--no-install` and no device option, it builds
-for any device, which signs with the profile Xcode already has. Before
-`build` or `install` puts an app on a device, it checks that the app's
-profile includes the device. When it does not, the command refuses the
-install, because `devicectl` would fail with only
-`ApplicationVerificationFailed`, and names the `build` that adds the device. When `devicectl` times out waiting
+the profile was made. A build for a device also passes
+`-allowProvisioningDeviceRegistration`, so a device the signing team has
+never seen is registered with the team first, as Xcode does when you run
+the app on it. Each registration uses one of the team's yearly device
+slots. With `--no-install` and no device option, it builds for any device,
+which signs with the profile Xcode already has and registers nothing.
+Before `build` or `install` puts an app on a device, it checks that the
+app's profile includes the device. When it does not, the command refuses
+the install, because `devicectl` would fail with only
+`ApplicationVerificationFailed`. For a build made for any device, the error
+names the `build` that adds the device. For a build made for the device,
+the error says that Xcode could not register it, as when your role on the
+team cannot register devices, and that the team's Account Holder or an
+Admin can. When `devicectl` times out waiting
 for CoreDevice, which can happen right after you log in, update Xcode, or
 connect a device for the first time, the error says to run the command again
 in a minute, and to run `killall CoreDeviceService` if it keeps timing out.
