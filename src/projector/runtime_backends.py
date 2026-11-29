@@ -5,11 +5,18 @@ import contextlib
 import dataclasses
 import json
 import os
+import re
 import shutil
 import uuid
 from typing import Any, Awaitable, Callable
 
 from .core import EnvironmentError, ProjectorError
+
+class RecapError(EnvironmentError):
+    def __init__(self, message: str, retry_at: float = 0) -> None:
+        super().__init__(message)
+        self.retry_at = retry_at
+
 
 Request = Callable[[str, dict], Awaitable[dict]]
 
@@ -38,7 +45,7 @@ class Codex(Backend):
         self.error = ""
         self.streamed: set[str] = set()
 
-    async def open(self) -> str:
+    async def connect(self) -> None:
         env = dict(os.environ)
         for key in ("PROJECTOR_SESSION", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
             env.pop(key, None)
@@ -50,9 +57,16 @@ class Codex(Backend):
                 stderr=asyncio.subprocess.PIPE, limit=4 * 1024 * 1024)
             self.reader = asyncio.create_task(self.read())
             self.stderr = asyncio.create_task(self.read_errors())
-            await self.call("initialize", {"clientInfo": {"name": "projector", "version": "1"},
+            self.initialized = await self.call("initialize", {"clientInfo": {"name": "projector", "version": "1"},
                                            "capabilities": {"experimentalApi": True}})
             await self.send({"method": "initialized", "params": {}})
+        except BaseException:
+            await self.close()
+            raise
+
+    async def open(self) -> str:
+        await self.connect()
+        try:
             fields = {"cwd": self.options["cwd"]}
             if self.options.get("model") and not self.session:
                 fields["model"] = self.options["model"]
@@ -61,6 +75,8 @@ class Codex(Backend):
             else:
                 result = await self.call("thread/start", fields)
             self.session = result["thread"]["id"]
+            self.options["model"] = result.get("model") or self.options.get("model", "")
+            self.options["provider"] = result.get("modelProvider") or self.options.get("provider", "")
             self.policy = {"approval": result.get("approvalPolicy"), "sandbox": result.get("sandbox"),
                            "reviewer": result.get("approvalsReviewer"), "profile": result.get("activePermissionProfile")}
             return self.session
@@ -135,6 +151,13 @@ class Codex(Backend):
                 await self.send({"id": message["id"], "error": {"code": -32601, "message": str(error)}})
 
     def notification(self, method: str, params: dict) -> None:
+        if self.options.get("recap") and method == "thread/started" and not self.session:
+            self.session = params.get("thread", {}).get("id")
+        if self.options.get("recap") and method == "turn/started":
+            self.turn = params.get("turn", {}).get("id")
+        if method == "account/rateLimits/updated":
+            self.emit("rate_limits", limits=params.get("rateLimits", {}))
+            return
         if params.get("threadId") != self.session:
             return
         if method == "item/agentMessage/delta":
@@ -165,7 +188,7 @@ class Codex(Backend):
         if self.turn:
             await self.call("turn/interrupt", {"threadId": self.session, "turnId": self.turn})
 
-    async def close(self) -> None:
+    async def close(self, grace: float = 5) -> None:
         for task in list(self.tasks):
             task.cancel()
         if self.tasks:
@@ -175,11 +198,11 @@ class Codex(Backend):
                 self.process.stdin.close()
             with contextlib.suppress(ProcessLookupError):
                 try:
-                    await asyncio.wait_for(self.process.wait(), 5)
+                    await asyncio.wait_for(self.process.wait(), grace)
                 except TimeoutError:
                     self.process.terminate()
                     try:
-                        await asyncio.wait_for(self.process.wait(), 5)
+                        await asyncio.wait_for(self.process.wait(), grace)
                     except TimeoutError:
                         self.process.kill()
                         await self.process.wait()
@@ -250,6 +273,7 @@ class Claude(Backend):
     def message(self, message: Any) -> None:
         name = type(message).__name__
         if name == "SystemMessage" and message.subtype == "init":
+            self.options["model"] = message.data.get("model") or self.options.get("model", "")
             self.policy = {"approval": message.data.get("permissionMode", "native settings"),
                            "sandbox": "native settings"}
             self.emit("configuration")
@@ -298,3 +322,121 @@ class Claude(Backend):
 
 def create(options: dict, request: Request) -> Claude | Codex:
     return {"claude": Claude, "codex": Codex}[options["backend"]](options, request)
+
+
+async def recap_codex(options: dict, prompt: str, schema: dict) -> str:
+    from . import runtime
+
+    async def refuse(method: str, params: dict) -> dict:
+        client.emit("recap_refused")
+        raise RecapError("Recap generation requested a tool or approval")
+
+    client = Codex({**options, "session": None, "recap": True}, refuse)
+    completed = False
+    retry_at = 0
+    try:
+        await client.connect()
+        version = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", client.initialized.get("userAgent", ""))
+        if version is None or tuple(map(int, version.groups())) < runtime.MINIMUM["codex"]:
+            minimum = ".".join(map(str, runtime.MINIMUM["codex"]))
+            raise RecapError(f"Codex recaps need version {minimum} or newer; update the native CLI")
+        effective = await client.call("config/read", {"cwd": options["cwd"], "includeLayers": False})
+        configuration = effective.get("config")
+        if not isinstance(configuration, dict) or not isinstance(configuration.get("mcp_servers", {}), dict):
+            raise RecapError("Cannot verify Codex recap isolation")
+        features = ("apps", "code_mode", "code_mode_only", "context_management", "current_time_reminder",
+                    "deferred_executor", "enable_fanout", "goals", "hooks", "image_generation", "memories",
+                    "multi_agent", "multi_agent_v2", "plugins", "request_permissions_tool", "shell_snapshot",
+                    "shell_tool", "standalone_web_search", "token_budget", "tool_suggest", "unified_exec", "view_image")
+        overrides = {"features." + feature: False for feature in features}
+        overrides.update({"mcp_servers": {name: {"enabled": False} for name in configuration.get("mcp_servers", {})},
+                          "cloud.skills.enabled": False, "skills.include_instructions": False,
+                          "tools.experimental_request_user_input.enabled": False, "tools.update_plan.enabled": False,
+                          "web_search": "disabled", "project_doc_max_bytes": 0,
+                          "default_permissions": ":read-only"})
+        fields = {"cwd": options["cwd"], "ephemeral": True, "environments": [], "dynamicTools": [],
+                  "runtimeWorkspaceRoots": [], "selectedCapabilityRoots": [], "config": overrides,
+                  "baseInstructions": prompt.split("\n", 1)[0], "developerInstructions": "",
+                  "approvalPolicy": "never", "sandbox": "read-only", "allowProviderModelFallback": False}
+        if options.get("model"):
+            fields["model"] = options["model"]
+        if options.get("provider"):
+            fields["modelProvider"] = options["provider"]
+        result = await client.call("thread/start", fields)
+        client.session = result["thread"]["id"]
+        if result.get("sandbox", {}).get("type") != "readOnly":
+            raise RecapError("Codex did not confirm read-only recap isolation")
+        result = await client.call("turn/start", {"threadId": client.session,
+            "input": [{"type": "text", "text": prompt.split("\n", 1)[-1], "text_elements": []}], "outputSchema": schema,
+            "environments": [], "runtimeWorkspaceRoots": []})
+        client.turn = result["turn"]["id"]
+        text = ""
+        while True:
+            event = await client.events.get()
+            if event.get("turn") not in (None, client.turn):
+                continue
+            if event["type"] == "rate_limits":
+                for window in event.get("limits", {}).values():
+                    if isinstance(window, dict) and window.get("usedPercent", 0) >= 100:
+                        retry_at = max(retry_at, window.get("resetsAt") or 0)
+            if event["type"] == "text":
+                text = text + event["text"] if event.get("delta") else event["text"]
+                if len(text.encode()) > 8192:
+                    raise RecapError("Recap response exceeds 8 KiB")
+            elif event["type"] in ("tool", "disconnected", "recap_refused"):
+                raise RecapError("Recap requested a tool or disconnected")
+            elif event["type"] == "turn_end":
+                if event.get("outcome") != "completed":
+                    raise RecapError("Codex recap failed or reached a usage limit", retry_at)
+                completed = True
+                return text
+    finally:
+        if not completed and client.turn:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(client.interrupt(), .75)
+        if client.session:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(client.call("thread/unsubscribe", {"threadId": client.session}), .75)
+        await client.close(grace=.75)
+
+
+async def recap_claude(options: dict, prompt: str, schema: dict) -> str:
+    try:
+        import claude_agent_sdk as sdk
+    except ImportError as error:
+        raise RecapError("Optional agent environment unavailable; run projector setup") from error
+    executable = shutil.which(options.get("executable") or "claude")
+    if executable is None:
+        raise RecapError("Claude Code executable is unavailable")
+    async def refuse(tool: str, inputs: dict, context: Any) -> Any:
+        return sdk.PermissionResultDeny(message="Recap requests cannot use tools")
+    settings = dict(cwd=options["cwd"], cli_path=executable, tools=[], allowed_tools=[],
+                    mcp_servers={}, strict_mcp_config=True, setting_sources=[], plugins=[], skills=[],
+                    system_prompt=prompt.split("\n", 1)[0], max_turns=1, can_use_tool=refuse,
+                    permission_mode="dontAsk", output_format={"type": "json_schema", "schema": schema},
+                    extra_args={"no-session-persistence": None},
+                    env={key: "" for key in ("PROJECTOR_SESSION", "PROJECTOR_PARENT_SESSION", "CODEX_THREAD_ID",
+                                             "CLAUDE_CODE_SESSION_ID", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")})
+    if options.get("model"):
+        settings["model"] = options["model"]
+    try:
+        configured = sdk.ClaudeAgentOptions(**settings)
+    except TypeError as error:
+        raise RecapError("Installed Claude SDK cannot isolate recap requests; run projector setup") from error
+    retry_at = 0
+    async with contextlib.aclosing(sdk.query(prompt=prompt.split("\n", 1)[-1], options=configured)) as messages:
+        async for message in messages:
+            if type(message).__name__ == "RateLimitEvent":
+                info = message.rate_limit_info
+                if info.status == "rejected":
+                    retry_at = max(retry_at, info.resets_at or 0)
+            if type(message).__name__ == "AssistantMessage":
+                if any(type(block).__name__ == "ToolUseBlock" and block.name != "StructuredOutput"
+                       for block in message.content):
+                    raise RecapError("Recap requested an external tool")
+            elif type(message).__name__ == "ResultMessage":
+                if message.is_error:
+                    raise RecapError("Claude recap failed or reached a usage limit", retry_at)
+                structured = getattr(message, "structured_output", None)
+                return json.dumps(structured) if structured is not None else message.result or ""
+    raise RecapError("Claude recap completed without a response")

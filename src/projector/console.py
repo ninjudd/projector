@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, TextIO
 
-from . import agents, artifact_panel, codex_watch, inbox, repo_inbox, rows, session_metadata, watch
+from . import agents, artifact_panel, codex_watch, inbox, repo_inbox, recaps, rows, session_metadata, watch
 from .core import ProjectorError
 
 INBOX_EVERY = 1.0
@@ -80,6 +80,7 @@ class Session:
     entries: list[dict] = field(default_factory=list)
     artifacts: list[dict] = field(default_factory=list)
     checkout: str = ""
+    description: recaps.Description = field(default_factory=recaps.Description)
 
     @property
     def directory(self) -> str:
@@ -162,6 +163,7 @@ class Found:
     """What a refresh read."""
 
     live: Optional[dict[str, tuple[str, str, str, Optional[float], tuple, Optional[list[dict]]]]] = None
+    descriptions: dict[str, recaps.Description] = field(default_factory=dict)
     directories: dict[str, str] = field(default_factory=dict)
     rows: dict[str, list[rows.Row]] = field(default_factory=dict)
     entries: dict[str, list[dict]] = field(default_factory=dict)
@@ -301,12 +303,6 @@ def needs(session: Session, now_ms: int) -> tuple:
     return (-asking, -newest, session.label, session.name)
 
 
-def headline(session: Session, now_ms: int) -> Optional[dict]:
-    """The newest open, awake question or request."""
-    return next((item for item in shown_items(session, now_ms)
-                 if item["kind"] in ASKING_KINDS and is_awake(item, now_ms)), None)
-
-
 def directory_label(cwd: str) -> str:
     if not cwd:
         return "Unknown working directory"
@@ -408,6 +404,10 @@ class Console:
         self.refresh_now = threading.Event()
         self.sessions: dict[str, Session] = {}
         self.metadata = session_metadata.SessionMetadata()
+        self.recaps = recaps.Recaps(root, self.metadata)
+        self.recap_open = False
+        self.recap_page = 0
+        self.recap_owner = None
         self.directories = session_metadata.SessionDirectories()
         self.view = "home"
         self.session: Optional[str] = None
@@ -450,6 +450,14 @@ class Console:
         if work is not None:
             found = self.load(work)
             if found.live is not None:
+                metadata = self.metadata.read({name: details[1] for name, details in found.live.items()})
+                for name, native in metadata.items():
+                    label, _, cwd, *rest = found.live[name]
+                    found.live[name] = (native.title or label, native.host, native.cwd or cwd, *rest)
+                for name, details in found.live.items():
+                    found.descriptions[name] = self.recaps.read(name, details[1], details[2], self.clock())
+                if any(one.state == "refresh queued" for one in found.descriptions.values()):
+                    self.ensure()
                 # Git lookup stays outside the screen lock so a slow repository cannot block navigation.
                 found.directories = self.directories.read({name: details[2] for name, details in found.live.items()})
             with self.lock:
@@ -491,10 +499,6 @@ class Console:
                     continue
                 found.live[name] = (*describe(self.root, name, delivery, record), seen, items)
                 found.entries[name] = entries
-            metadata = self.metadata.read({name: details[1] for name, details in found.live.items()})
-            for name, native in metadata.items():
-                label, _, cwd, *rest = found.live[name]
-                found.live[name] = (native.title or label, native.host, native.cwd or cwd, *rest)
             names = list(found.live)
         for name in names:
             if work.rows or name not in work.signatures:
@@ -517,6 +521,9 @@ class Console:
                 session.signature = seen
                 if items is not None:
                     session.items = items
+        for name, description in found.descriptions.items():
+            if name in self.sessions:
+                self.sessions[name].description = description
         for name, found_rows in found.rows.items():
             if name in self.sessions:
                 self.sessions[name].rows = found_rows
@@ -657,6 +664,16 @@ class Console:
                 self.interrupt()
                 return
             self.exit_at = None
+            if self.field is None and self.recap_available() and name == "p":
+                self.recap_open = not self.recap_open
+                self.recap_page = 0
+                return
+            if self.field is None and self.recap_open and name in ("esc", "left", "right"):
+                if name == "esc":
+                    self.recap_open = False
+                else:
+                    self.recap_page += -1 if name == "left" else 1
+                return
             if self.field is not None:
                 self.field_key(name)
             elif name in ("up", "k", "down", "j"):
@@ -759,11 +776,13 @@ class Console:
         self.reveal = True
 
     def open_panel(self, name: str) -> None:
+        self.recap_open = False
         self.view, self.session, self.selected = "panel", name, None
         self.offset = 0
         self.close_drawer()
 
     def go_home(self) -> None:
+        self.recap_open = False
         self.close_drawer()
         self.field = self.kept_note = None
         self.view, self.selected, self.session = "home", self.session, None
@@ -1173,9 +1192,30 @@ class Console:
             self.reveal = False
             return body[self.offset:self.offset + room]
 
+    def recap_available(self) -> bool:
+        session = self.viewed()
+        return bool(session and session.host in ("claude", "codex") and self.field is None
+                    and (self.view == "home" or self.drawer is None))
+
+    def recap_line(self, width: int, prefix: str = "") -> Line:
+        session = self.viewed()
+        if session is None:
+            return Line([])
+        owner = (session.name, self.view)
+        if owner != self.recap_owner:
+            self.recap_page = 0
+            self.recap_owner = owner
+        text = prefix + session.description.details(self.clock())
+        room = max(1, width - 22)
+        pages = textwrap.wrap(text, room) or [""]
+        self.recap_page %= len(pages)
+        return Line([(fit(f"{pages[self.recap_page]} · {self.recap_page + 1}/{len(pages)} ←→ · Esc", width), "subtle")])
+
     def footer(self, width: Optional[int] = None) -> list[Line]:
         """The lines under the body: what the keys do, and the last refusal or note."""
         with self.lock:
+            if self.recap_open and not self.recap_available():
+                self.recap_open = False
             lines = [Line([(self.status, "error")])] if self.status else []
             if self.field is not None and self.field.inline:
                 return [*lines, Line([("Enter records, with the note if you typed one · Esc back to the options",
@@ -1184,6 +1224,8 @@ class Console:
                 return [*lines, Line([("Enter sends · Esc cancels", "subtle")])]
             if self.exit_at is not None and self.clock() - self.exit_at < EXIT_WINDOW:
                 return [*lines, Line([("Press Ctrl-C again to exit", "warning")])]
+            if self.recap_open and self.recap_available():
+                return [self.recap_line(width or 100)]
             if self.view == "home":
                 session = self.viewed()
                 action = "Enter or → expand group" if session and session.directory in self.collapsed else (
@@ -1194,6 +1236,8 @@ class Console:
                         " · Ctrl-C twice quit")
             else:
                 hint = "↑↓ move · Enter press or open · ← or Esc close · PgUp PgDn scroll · Ctrl-C twice quit"
+            if self.recap_available():
+                hint = "p recap · " + hint
             return [*lines, Line([(hint, "subtle")])]
 
     def home_lines(self, width: int) -> tuple[list[Line], tuple[int, int]]:
@@ -1243,8 +1287,7 @@ class Console:
             if session.directory in self.collapsed:
                 continue
             start = len(lines)
-            request = headline(session, now)
-            lines.append(columns(session.label, counts[session.name], request["subject"] if request else "—",
+            lines.append(columns(session.label, counts[session.name], session.description.text,
                                  ages[session.name], session.name == chosen))
             lines[-1].targets = [(0, width, Target(session.name))]
             if session.name == chosen:

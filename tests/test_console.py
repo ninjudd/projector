@@ -557,8 +557,9 @@ class SessionColumns(ConsoleCase):
         self.assertTrue(lines[3].text.startswith("▸ "))
         self.assertNotIn("PR", lines[3].text)
 
-    def test_a_newer_notice_does_not_replace_the_latest_open_request(self) -> None:
+    def test_the_description_uses_the_registered_summary_and_items_stay_in_the_panel(self) -> None:
         self.claude("s1")
+        write_json(self.folder("s1") / "agent.json", {"schema_version": 1, "summary": "Review the parser"})
         with mock.patch.object(inbox, "now_ms", return_value=int(self.clock.now * 1000) - 3000):
             self.ask("s1", "Check the build?")
         with mock.patch.object(inbox, "now_ms", return_value=int(self.clock.now * 1000) - 2000):
@@ -568,16 +569,16 @@ class SessionColumns(ConsoleCase):
         self.console.tick()
         row = next(line.text for line in self.console.lines(100)[0] if line.text.startswith("▸ "))
 
-        self.assertIn("Test the preview", row)
+        self.assertIn("Review the parser", row)
         self.assertNotIn("Uploaded the build", row)
         self.assertNotIn("Check the build?", row)
-
+        self.console.open_panel("s1")
+        self.assertIn("Test the preview", self.screen())
+        self.assertIn("Check the build?", self.screen())
         inbox.done("s1", "2")
         self.clock.now += console.INBOX_EVERY
         self.console.tick()
-        row = next(line.text for line in self.console.lines(100)[0] if line.text.startswith("▸ "))
-        self.assertIn("Check the build?", row)
-        self.assertNotIn("Test the preview", row)
+        self.assertIn("Check the build?", self.screen())
 
     def test_the_right_edge_uses_the_pull_update_time_instead_of_polling_or_heartbeat_time(self) -> None:
         self.codex("s1", cwd="/work/app")

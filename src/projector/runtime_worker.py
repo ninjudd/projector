@@ -45,6 +45,8 @@ class Worker:
                 "generation": self.generation, "pid": os.getpid(), "launch": self.launch["id"],
                 "parent": self.launch.get("parent", ""),
                 "executable": self.launch.get("executable"), "backend_version": self.launch.get("backend_version"),
+                "model": getattr(self.backend, "options", {}).get("model") or self.launch.get("model", ""),
+                "provider": getattr(self.backend, "options", {}).get("provider", ""),
                 "sdk": runtime.SDK if self.launch["backend"] == "claude" else None,
                 "owner": owner, "state": self.state, "renewed_at": time.time(), "error": error,
                 "policy": getattr(self.backend, "policy", {}), "paused": self.paused})

@@ -1026,7 +1026,7 @@ class Daemon:
     def write_daemon(self) -> None:
         write_json(self.root / "daemon.json", {"pid": self.pid, "version": self.version,
                                                "started_at": stamp(self.started_at), "operator": self.operator,
-                                               "runtime_protocol": 1})
+                                               "runtime_protocol": 2})
 
     def read_operator(self, now: float) -> None:
         """Read the login `gh` is signed in as at the start and on each full pass, and drop every ETag when it
@@ -1072,8 +1072,12 @@ class Daemon:
             if self.stop_requested():
                 self.log("stopping: the stop file names this daemon")
                 return False
-            from . import runtime
+            from . import recaps, runtime
             runtime.coordinate(self.root)
+            try:
+                recaps.coordinate(self.root)
+            except (OSError, ValueError, TypeError, ProjectorError):
+                self.log("recap scheduling unavailable")
             self.scan(now)
             self.take_refreshes(now)
             if self.live:

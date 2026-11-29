@@ -136,6 +136,36 @@ a turn does not mark a Projector project completed. Stopped sessions remain
 in the list. A launch that fails before registration remains visible with
 its error; `r` retries it and `x` removes it once its worker has exited.
 
+## Read session recaps
+
+The session list describes progress with a saved Claude recap or a locally
+cached recap generated through the session's provider. Until one is ready,
+it shows the latest user request or registered summary. Generic processes
+keep their registered summaries. Inbox questions and requests remain in the
+selected session's panel.
+
+Press `p` on an agent row or in an external agent's panel to inspect recap
+source, age, and refresh errors in the footer. Page with Left and Right;
+Escape returns to the hints. In managed chats, press Up, then `p` for
+Details. These controls preserve the prompt draft and screen layout.
+
+Generation uses your native provider's usage allowance, through a temporary
+request that cannot execute external tools or resume the source conversation.
+It runs only while a console requests it. The machine starts at most one job
+per minute and a session at most one every five minutes. Failed revisions
+wait 30 minutes or a later provider reset. Missing dependencies, login, or
+unsupported isolation keep the last valid text and show an error in Details.
+They never open an inbox approval or install packages.
+
+To disable generation while keeping saved and cached recaps, run:
+
+```sh
+project config set console.recaps.generate false --user
+```
+
+Recaps stay in local watch state and are not published through the relay.
+See [Console recaps](cli.md#use-the-console) for storage and limits.
+
 ## Answer the inbox
 
 Projector questions, requests, review events, agent messages, and your answers

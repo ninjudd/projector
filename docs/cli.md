@@ -1115,6 +1115,7 @@ reads, which are these:
 | `watch.renotify` | whole number | `900` | the watch daemon, from `~/.projector.toml` only, as the seconds before work that still stands is announced again |
 | `watch.review_stall` | whole number | `1800` | the watch daemon, from `~/.projector.toml` only, as the seconds a review's lock can go unchanged before the daemon treats the review as stalled |
 | `watch.fetch_default` | boolean | `true` | the watch daemon, from the configuration of each checkout a live session works in, to fetch the checkout's default branch on each full pass into `refs/projector/default/origin/<branch>`; `false` fetches nothing for it |
+| `console.recaps.generate` | boolean | `true` | Generate missing or outdated local session recaps through the native provider; `false` keeps saved and cached recaps without starting requests |
 | `panel.background` | string | `auto` | Projector's panel in Claude Code, as its background in a terminal: `auto` picks one from the Claude Code theme; `rgb(r,g,b)`, `#rgb`, `#rrggbb`, or `ansi256(n)`, with each number from 0 to 255, is drawn as written; `sidebar` draws the theme's `composerSidebarBackground`, `black` `rgb(0,0,0)`, and `white` `rgb(255,255,255)`. The panel draws any other value as `auto` and says so once |
 | `agent.message_limit` | whole number | `12` | `project agent send` and `reply`, from the checkout the sending session works in, as the most messages one session sends to one other session in a rolling hour; at least `1` |
 | `agent.auto_register` | boolean | `true` | `project watch add` and the Codex hooks, from the checkout the session works in, to register a session that subscribes to a pull request for agent messages, with a generated summary; `false` subscribes it without registering it, as [Registered when it subscribes](#registered-when-it-subscribes) describes. A session that ran `project agent unregister` is never registered this way, whatever the setting says |
@@ -3464,8 +3465,11 @@ The session list has four aligned fields, without headings:
   has no highlight.
 - **PRs** counts all open pull requests the session fixes or reviews, as
   `1 PR` or `5 PRs`, in orange. The count is blank when there are none.
-- **Latest request** shows the newest open, awake question or request.
-  Notices and messages do not replace it. A session with none shows `—`.
+- **Recap** describes the goal, progress, and remaining work. It prefers a
+  saved native Claude recap or the shared local generated recap. Before the
+  first recap, it shows the latest substantive user request, the registered
+  summary, or an empty description. Generic processes show their registered
+  summaries. Questions and requests stay in the panel.
 - **Updated** leaves one space at the right edge and shows the age of the most recent
   Projector activity: the agent registration's update, an inbox file change,
   a pull request's GitHub update, or a repository inbox update. Polls and
@@ -3475,7 +3479,38 @@ The session list has four aligned fields, without headings:
 Sessions with different native IDs remain separate, even when they share a
 title, directory, or pull requests.
 
-Long names and requests shorten with an ellipsis to keep the other columns
+Press `p` on an agent row, or in an external agent's panel with no drawer
+open, to show recap source, age, refresh state, and errors in the footer.
+Left and Right page through the details; Escape restores the hints. Changing
+home-list selection updates the details for the selected agent. Selecting a
+generic process restores the hints. In a managed chat, press Up, then `p`
+for Details. The prompt draft stays intact.
+
+Generation uses the session provider's normal usage allowance. It runs only
+while a console has renewed demand, through an isolated request with no
+external tools, hooks, plugins, project instructions, or source-session
+resume. One job runs at a time per machine, at most one starts per minute,
+and each session starts at most once every five minutes. Setup and generation
+have 40 seconds, followed by at most five seconds for cleanup. A failed
+revision waits 30 minutes, or a later reported provider reset. A refresh
+failure keeps the last valid recap and appears in the footer, without an
+inbox item.
+
+To keep native and cached recaps without generating new ones, run:
+
+```sh
+project config set console.recaps.generate false --user
+```
+
+The setting follows the session's actual working directory. Recap data stays
+beside its local watch state in `recap.json`; pending requests and attempts
+use separate files there. It is not sent to the relay, Git, or the site.
+Codex uses its installed native executable. Claude generation requires the
+optional environment prepared by `projector setup`. A missing dependency or
+login leaves saved text available; opening the console installs nothing and
+starts no login flow.
+
+Long names and recaps shorten with an ellipsis to keep the other columns
 visible. Within each directory, sessions with the most open questions and
 requests come first. Ties go to the session whose newest item is newest,
 then to the name.

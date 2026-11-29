@@ -197,6 +197,9 @@ class Console(console.Console):
                 self.status = str(error)
 
     def click_target(self, target):
+        if self.view == "home" and self.recap_open and target.entry is None:
+            super().click(target)
+            return
         if (target.control is not None and target.entry is None and target.session == self.session
                 and self.field is not None and self.field.purpose in ("chat-options", "launch-settings", "launch-models")):
             self.status = ""
@@ -325,6 +328,9 @@ class Console(console.Console):
         if purpose in ("chat-options", "launch-settings", "launch-models") and name in ("left", "right"):
             self.menu_page += -1 if name == "left" else 1
             return
+        if purpose == "chat-info" and name in ("left", "right"):
+            self.recap_page += -1 if name == "left" else 1
+            return
         if purpose in ("chat-options", "chat-info"):
             if name in ("esc", "down", "enter", "ctrl-j"):
                 self.compose()
@@ -404,6 +410,7 @@ class Console(console.Console):
 
     def session_mode(self, purpose):
         self.menu_page = 0
+        self.recap_page = 0
         self.field = InlineField(purpose, None, "")
 
     def runtime_action(self, action):
@@ -577,10 +584,16 @@ class Console(console.Console):
         width = max(1, width or 100)
         typing = self.field
         if typing is None:
+            if self.recap_open:
+                if self.recap_available():
+                    return [self.recap_line(width)]
+                self.recap_open = False
             if self.view == "home":
                 if self.status:
                     return [Line([(console.fit(self.status, width), "error")])]
                 hint = "n new agent session"
+                if self.recap_available():
+                    hint += " · p recap"
                 if self.sessions:
                     session = self.viewed()
                     action = "Enter expand" if session and session.directory in self.collapsed else (
@@ -612,7 +625,8 @@ class Console(console.Console):
             policy = current.get("policy", {})
             text = (f"{current.get('backend', 'Agent')} · {current.get('state', 'unknown')} · "
                     f"approvals: {policy.get('approval') or 'native settings'} · "
-                    f"sandbox: {policy.get('sandbox') or 'native settings'} · ↓ prompt")
+                    f"sandbox: {policy.get('sandbox') or 'native settings'} · ")
+            return [self.recap_line(width, text)]
         elif purpose in ("launch-prompt", "chat", "queue-edit"):
             current = self.runtimes.get(self.session, {})
             commands = self.runtime_views.get(self.session, {}).get("commands", [])
