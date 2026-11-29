@@ -1,7 +1,7 @@
 {
   "name": "projector",
   "displayName": "Projector",
-  "version": "0.10.20",
+  "version": "0.10.21",
   "description": "Git-native project plans and agent workflows for any repository",
   "author": {
     "name": "Justin Balthrop",
