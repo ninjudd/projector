@@ -27,12 +27,17 @@ def visible(text: str) -> str:
     return clean(text)
 
 
-def user_text(text: str) -> str:
+def injected(text: str) -> bool:
     injections = ("PROJECTOR WATCH", "PEER MESSAGE", "PEER REPLY", "ANSWER ", "DONE ", "STARTED ", "UNCLEAR ",
                   "DECLINED ", "<system-reminder>", "<environment_context>", "<command-message>",
                   "<local-command-caveat>", "<context_summary>", "# AGENTS.md instructions",
                   "You are performing a CONTEXT")
-    if text.lstrip().startswith(injections):
+    text = text.lstrip()
+    return text.startswith(injections) or bool(re.match(r"<(?:skill|skills_instructions)(?:\s|>)", text))
+
+
+def user_text(text: str) -> str:
+    if injected(text):
         return ""
     return visible(text)[:8192]
 
@@ -135,7 +140,9 @@ class Transcript:
             content = message.get("content", [])
             text = content if isinstance(content, str) else "\n".join(
                 block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text")
-            if kind == "user" and not record.get("isMeta") and text:
+            if kind == "user" and (record.get("isMeta") or injected(text)):
+                return
+            if kind == "user" and text:
                 parent = record.get("parentUuid")
                 if parent in self.messages and parent != self.last_message:
                     self.rewind(digest((self.identity, "branch", parent, marker)))
@@ -148,10 +155,11 @@ class Transcript:
                 self.finish(marker, record.get("timestamp"))
             elif kind == "system" and record.get("subtype") == "away_summary":
                 content = record.get("content")
-                if isinstance(content, str) and clean(content) and self.value.revision:
+                content = clean(content) if isinstance(content, str) else ""
+                if content and not injected(content) and self.value.revision:
                     self.value.native = {"source": "claude-native", "revision": self.value.revision,
                         "through_at": self.value.through_at, "generated_at": watch.seconds_of(record.get("timestamp")) or 0,
-                        "summary": clean(content)[:700], "next_action": None}
+                        "summary": content[:700], "next_action": None}
             elif kind == "system" and record.get("subtype") == "compact_boundary":
                 self.rewind(marker)
             if kind in ("user", "assistant") and marker:

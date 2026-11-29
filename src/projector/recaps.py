@@ -50,10 +50,13 @@ def output(text: str) -> dict:
         raise InvalidRecap("The recap summary is empty or exceeds 700 characters")
     if action is not None and (not isinstance(action, str) or len(action) > 200):
         raise InvalidRecap("The recap next action exceeds 200 characters")
-    if not session_metadata.clean(summary):
+    summary = session_metadata.clean(summary)
+    action = session_metadata.clean(action) if action else None
+    if not summary:
         raise InvalidRecap("The recap summary has no visible text")
-    return {"summary": session_metadata.clean(summary),
-            "next_action": session_metadata.clean(action) if action else None}
+    if session_metadata.injected(summary) or (action and session_metadata.injected(action)):
+        raise InvalidRecap("The recap contains host instructions")
+    return {"summary": summary, "next_action": action}
 
 
 def prompt(source: session_metadata.Conversation) -> str:
@@ -98,7 +101,9 @@ def valid(cached: dict, source: session_metadata.Conversation) -> bool:
             and isinstance(cached.get("revision"), str) and cached["revision"] in source.revisions
             and isinstance(cached.get("summary"), str) and 0 < len(cached["summary"]) <= 700
             and bool(session_metadata.clean(cached["summary"]))
-            and (action is None or isinstance(action, str) and len(action) <= 200)
+            and not session_metadata.injected(session_metadata.clean(cached["summary"]))
+            and (action is None or isinstance(action, str) and len(action) <= 200
+                 and not session_metadata.injected(session_metadata.clean(action)))
             and number(cached.get("through_at", 0)) and number(cached.get("generated_at", 0)))
 
 

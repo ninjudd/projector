@@ -44,6 +44,84 @@ class RecapCase(ConsoleCase):
 
 
 
+class RecapInstructionFiltering(RecapCase):
+    def test_codex_skill_instructions_do_not_replace_the_request_or_enter_recap_history(self):
+        path = self.transcript(backend='codex')
+        self.append(path, {'type': 'session_meta', 'payload': {'id': 's1', 'source': 'cli'}},
+                    {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': 'turn'}},
+                    {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [
+                        {'type': 'input_text', 'text': 'Review the changes'}]}},
+                    {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [
+                        {'type': 'input_text', 'text': '<skill> <name>example:review</name> <path>/plugins/example/SKILL.md</path>Review instructions</skill>'}]}},
+                    {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': [
+                        {'type': 'output_text', 'text': 'Reviewed the changes.'}]}},
+                    {'type': 'event_msg', 'timestamp': watch.stamp(self.clock.now),
+                     'payload': {'type': 'task_complete', 'turn_id': 'turn'}})
+        self.console.tick()
+        source = self.source(backend='codex')
+        self.assertEqual('Review the changes', self.console.sessions['s1'].description.text)
+        self.assertEqual([{'role': 'user', 'text': 'Review the changes'},
+                          {'role': 'assistant', 'text': 'Reviewed the changes.'}], source.history[0])
+        self.assertNotIn('SKILL.md', recaps.prompt(source))
+
+    def test_claude_skill_instructions_cannot_rewind_the_visible_conversation(self):
+        path = self.transcript()
+        self.exchange(path)
+        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary', 'content': 'Clock complete.'})
+        self.console.tick()
+        before = self.source().revision
+        self.append(path, {'sessionId': 's1', 'uuid': 'injected', 'parentUuid': 'one', 'type': 'user',
+                          'message': {'content': '<skills_instructions>Loaded skill instructions</skills_instructions>'}})
+        self.clock.now += 1
+        self.console.tick()
+        self.assertEqual((before, 'Clock complete.'),
+                         (self.source().revision, self.console.sessions['s1'].description.text))
+        self.append(path, {'sessionId': 's1', 'uuid': 'next', 'parentUuid': 'one-reply', 'type': 'user',
+                           'message': {'content': 'Add alarms'}})
+        self.clock.now += 1
+        self.console.tick()
+        self.assertEqual('Clock complete.', self.console.sessions['s1'].description.text)
+
+    def test_existing_instruction_only_recaps_fall_back_to_the_real_request(self):
+        path = self.transcript()
+        self.exchange(path)
+        source = self.source()
+        for summary, action in (('<skill> <name>example:review</name> <path>/plugins/example/SKILL.md</path></skill>', None),
+                                ('Clock complete.', '<skill>Loaded instructions</skill>')):
+            with self.subTest(summary=summary, action=action):
+                cached = recaps.recap(source, {'source': 'generated', 'revision': source.revision,
+                                               'summary': summary, 'next_action': action})
+                write_json(self.folder('s1') / 'recap.json', cached)
+                self.clock.now += 1
+                self.console.tick()
+                self.assertEqual('Build a clock', self.console.sessions['s1'].description.text)
+                self.assertTrue(read_json(self.folder('s1') / 'recap-request.json')['pending'])
+
+    def test_instruction_only_native_recaps_do_not_replace_the_last_good_recap(self):
+        path = self.transcript()
+        self.exchange(path)
+        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary', 'content': 'Clock complete.'})
+        self.console.tick()
+        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary',
+                          'content': '<skill>Loaded instructions</skill>'})
+        self.clock.now += 1
+        self.console.tick()
+        self.assertEqual(('Clock complete.', 'Clock complete.'),
+                         (self.console.sessions['s1'].description.text, read_json(self.folder('s1') / 'recap.json')['summary']))
+
+    def test_generated_recaps_reject_host_instructions_in_either_output_field(self):
+        for summary, action in (('<skill>Loaded instructions</skill>', None),
+                                ('Review complete.', '<skills_instructions>Loaded instructions</skills_instructions>')):
+            with self.subTest(summary=summary, action=action), self.assertRaises(recaps.InvalidRecap):
+                recaps.output(json.dumps({'summary': summary, 'next_action': action}))
+
+    def test_actual_user_markup_remains_visible_in_the_request_fallback(self):
+        path = self.transcript()
+        self.exchange(path, prompt='<widget><name>Clock</name></widget>')
+        self.console.tick()
+        self.assertEqual('<widget><name>Clock</name></widget>', self.console.sessions['s1'].description.text)
+
+
 class RecapFiles(RecapCase):
     def test_native_recaps_wait_for_complete_records_and_never_cover_later_work(self):
         path = self.transcript()
