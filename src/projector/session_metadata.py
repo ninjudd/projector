@@ -14,6 +14,7 @@ from typing import Callable
 from . import config, watch
 
 READ_BYTES = 256 * 1024
+LOOKBACK_BYTES = 2 * 1024 * 1024
 
 
 def clean(text: str) -> str:
@@ -22,17 +23,51 @@ def clean(text: str) -> str:
 
 
 def visible(text: str) -> str:
+    text = without_markup(text)
     text = re.sub(r"(?i)\b(?:sk-(?:ant-)?|gh[opusr]_)[a-z0-9_-]{12,}|\bBearer\s+\S+", "[redacted]", text)
     text = re.sub(r"(?i)\b(api[_-]?key|password|access[_-]?token|secret)\s*[:=]\s*[^\s,;]+", r"\1=[redacted]", text)
     return clean(text)
 
 
-def user_text(text: str) -> str:
+def without_markup(text: str) -> str:
+    if "<" not in text and "[Image #" not in text:
+        return text
+    parts: list[str] = []
+    stack: list[tuple[str, int]] = []
+    openings: dict[str, list[int]] = {}
+    end = 0
+    for tag in re.finditer(r"<(/?)([A-Za-z][A-Za-z0-9_.:-]*)([^<>]*)>", text):
+        parts.append(text[end:tag.start()])
+        name = tag[2].casefold()
+        if tag[1] and name in openings:
+            position = openings[name][-1]
+            del parts[stack[position][1]:]
+            while len(stack) > position:
+                removed, _ = stack.pop()
+                openings[removed].pop()
+                if not openings[removed]:
+                    del openings[removed]
+        elif not tag[1] and not tag[3].rstrip().endswith("/"):
+            openings.setdefault(name, []).append(len(stack))
+            stack.append((name, len(parts)))
+        end = tag.end()
+    parts.append(text[end:])
+    if not end and re.fullmatch(r"\s*<[A-Za-z][A-Za-z0-9_.:-]*\s+[^<>]*[\"'][^<>]*", text):
+        return ""
+    result = " ".join(parts)
+    return re.sub(r"\[Image #\d+\]", "", result) if end or "<" not in text else result
+
+
+def injected(text: str) -> bool:
     injections = ("PROJECTOR WATCH", "PEER MESSAGE", "PEER REPLY", "ANSWER ", "DONE ", "STARTED ", "UNCLEAR ",
-                  "DECLINED ", "<system-reminder>", "<environment_context>", "<command-message>",
-                  "<local-command-caveat>", "<context_summary>", "# AGENTS.md instructions",
-                  "You are performing a CONTEXT")
-    if text.lstrip().startswith(injections):
+                  "DECLINED ", "# AGENTS.md instructions", "You are performing a CONTEXT",
+                  "Another Claude session sent a message:")
+    return text.lstrip().startswith(injections) or bool(text.strip() and "<" in text and not without_markup(text).strip())
+
+
+def user_text(text: str) -> str:
+    text = without_markup(text)
+    if injected(text):
         return ""
     return visible(text)[:8192]
 
@@ -51,6 +86,7 @@ class Conversation:
     idle: bool = False
     ready: bool = False
     request: str = ""
+    reply: str = ""
     model: str = ""
     provider: str = ""
     history: list[list[dict]] = field(default_factory=list)
@@ -61,18 +97,17 @@ class Conversation:
 class Transcript:
     def __init__(self, session: str, backend: str) -> None:
         self.session, self.backend = session, backend
-        self.reader = MetadataFile()
+        self.reader = MetadataFile(recent=True)
         self.path: Path | None = None
         self.reset()
 
     def reset(self) -> None:
         self.value = Conversation(self.session, self.backend)
-        self.identity = ""
-        self.chain = ""
+        self.identity = self.session
         self.pending: list[dict] = []
         self.turn = ""
-        self.valid = True
-        self.messages: set[str] = set()
+        self.valid = self.backend != "codex"
+        self.parents: set[str] = set()
         self.last_message = ""
 
     def update_epoch(self) -> None:
@@ -90,19 +125,19 @@ class Transcript:
 
     def rewind(self, identity: str) -> None:
         self.identity = identity
-        self.chain = ""
         self.value.revisions.clear()
         self.value.history.clear()
         self.value.native = None
-        self.value.revision = self.value.request = ""
+        self.value.revision = self.value.request = self.value.reply = ""
         self.value.idle = False
         self.pending = []
 
     def answer(self, text: str) -> None:
-        if not self.pending or not text:
-            return
         text = visible(text)
-        if self.pending[-1]["role"] == "assistant":
+        if not text:
+            return
+        self.value.reply = text[-8192:]
+        if self.pending and self.pending[-1]["role"] == "assistant":
             self.pending[-1]["text"] = (self.pending[-1]["text"] + " " + text)[-8192:]
         else:
             self.pending.append({"role": "assistant", "text": text[-8192:]})
@@ -111,9 +146,9 @@ class Transcript:
         self.value.idle = True
         if not self.pending or not any(one["role"] == "assistant" for one in self.pending):
             return
-        self.chain = digest((self.chain, marker, self.pending))
-        self.value.revision = self.chain
-        self.value.revisions[self.chain] = len(self.value.revisions)
+        revision = digest((self.identity, marker, self.pending))
+        self.value.revision = revision
+        self.value.revisions[revision] = len(self.value.revisions)
         self.value.through_at = watch.seconds_of(at) or 0
         self.value.history = (self.value.history + [self.pending])[-8:]
         self.pending = []
@@ -126,8 +161,6 @@ class Transcript:
         if self.backend == "claude":
             if record.get("sessionId", self.session) != self.session:
                 return
-            if not self.identity:
-                self.identity = marker
             message = record.get("message", {})
             if not isinstance(message, dict):
                 message = {}
@@ -135,12 +168,18 @@ class Transcript:
             content = message.get("content", [])
             text = content if isinstance(content, str) else "\n".join(
                 block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text")
-            if kind == "user" and not record.get("isMeta") and text:
+            if kind == "user" and (record.get("isMeta") or injected(text)):
+                if not record.get("isMeta"):
+                    self.value.idle = False
+                if marker:
+                    self.parents.add(marker)
+                return
+            if kind == "user" and text:
                 parent = record.get("parentUuid")
-                if parent in self.messages and parent != self.last_message:
+                if parent and self.last_message and parent not in self.parents:
                     self.rewind(digest((self.identity, "branch", parent, marker)))
                 self.start(text, marker)
-            elif kind == "assistant" and self.pending:
+            elif kind == "assistant":
                 self.answer(text)
                 if message.get("stop_reason") == "end_turn":
                     self.finish(marker, record.get("timestamp"))
@@ -148,15 +187,19 @@ class Transcript:
                 self.finish(marker, record.get("timestamp"))
             elif kind == "system" and record.get("subtype") == "away_summary":
                 content = record.get("content")
-                if isinstance(content, str) and clean(content) and self.value.revision:
+                content = clean(without_markup(content)) if isinstance(content, str) else ""
+                if content and not injected(content) and self.value.revision:
                     self.value.native = {"source": "claude-native", "revision": self.value.revision,
                         "through_at": self.value.through_at, "generated_at": watch.seconds_of(record.get("timestamp")) or 0,
-                        "summary": clean(content)[:700], "next_action": None}
+                        "summary": content[:700], "next_action": None}
             elif kind == "system" and record.get("subtype") == "compact_boundary":
                 self.rewind(marker)
-            if kind in ("user", "assistant") and marker:
-                self.messages.add(marker)
-                self.last_message = marker
+            if marker:
+                if kind in ("user", "assistant") and visible(text):
+                    self.parents = {marker}
+                    self.last_message = marker
+                else:
+                    self.parents.add(marker)
         else:
             payload = record.get("payload", {})
             if not isinstance(payload, dict):
@@ -192,17 +235,23 @@ class Transcript:
                 if event == "thread_rolled_back":
                     self.rewind(digest((self.identity, marker, payload)))
 
-    def read(self, path: Path) -> Conversation:
+    def read(self, path: Path, keys: tuple[str, ...] = ()) -> Conversation:
         if not path.is_file():
             return replace(self.value, ready=False, idle=False)
         self.path = path
-        self.reader.read(path, "sessionId", (), self.consume, self.reset)
+        self.reader.read(path, "sessionId", keys, self.consume, self.reset)
+        if self.reader.jumped and not (self.value.request or self.value.reply or self.value.native):
+            self.reader = MetadataFile(recent=True, records=self.reader.records)
+            self.reset()
+            self.reader.read(path, "sessionId", keys, self.consume, self.reset, limit=LOOKBACK_BYTES)
         self.update_epoch()
         return self.value
 
 
 @dataclass
 class MetadataFile:
+    recent: bool = False
+    jumped: bool = False
     signature: tuple | None = None
     offset: int = 0
     partial: bool = False
@@ -212,7 +261,10 @@ class MetadataFile:
     records: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def read(self, path: Path, identifier: str, keys: tuple[str, ...],
-             consume: Callable[[dict], None] | None = None, reset: Callable[[], None] | None = None) -> dict[str, dict[str, str]]:
+             consume: Callable[[dict], None] | None = None, reset: Callable[[], None] | None = None,
+             *, limit: int | None = None) -> dict[str, dict[str, str]]:
+        self.jumped = False
+        header: list[bytes] = []
         try:
             stat = path.stat()
             signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
@@ -221,7 +273,7 @@ class MetadataFile:
             replaced = self.signature is not None and signature != self.signature and (
                 signature[:2] != self.signature[:2] or stat.st_size <= self.signature[2])
             with path.open("rb") as stream:
-                budget = READ_BYTES
+                budget = READ_BYTES if limit is None else limit
                 if not replaced and signature != self.signature and self.anchor:
                     stream.seek(self.offset - len(self.anchor))
                     replaced = stream.read(len(self.anchor)) != self.anchor
@@ -231,6 +283,18 @@ class MetadataFile:
                     self.skipping = False
                     self.buffer = self.anchor = b""
                     self.records.clear()
+                    if reset is not None:
+                        reset()
+                if self.recent and stat.st_size - self.offset > budget:
+                    self.jumped = True
+                    stream.seek(0)
+                    first = stream.read(min(64 * 1024, budget // 4))
+                    header = first.split(b"\n")[:-1]
+                    budget -= len(first) + 1
+                    self.offset = stat.st_size - budget
+                    stream.seek(self.offset - 1)
+                    self.skipping = stream.read(1) != b"\n"
+                    self.buffer = self.anchor = b""
                     if reset is not None:
                         reset()
                 stream.seek(self.offset)
@@ -254,7 +318,7 @@ class MetadataFile:
             self.skipping = True
         self.partial = self.offset >= stat.st_size and bool(self.buffer or self.skipping)
         markers = [('"' + key + '"').encode() for key in keys]
-        for line in lines:
+        for index, line in enumerate([*header, *lines]):
             if consume is None and not any(marker in line for marker in markers):
                 continue
             try:
@@ -263,7 +327,7 @@ class MetadataFile:
                 continue
             if not isinstance(record, dict):
                 continue
-            if consume is not None:
+            if consume is not None and (index >= len(header) or record.get("type") == "session_meta"):
                 try:
                     consume(record)
                 except (ValueError, TypeError, AttributeError):
@@ -274,7 +338,8 @@ class MetadataFile:
             for key in keys:
                 value = record.get(key)
                 if isinstance(value, str) and value.strip():
-                    self.records.setdefault(name, {})[key] = value
+                    if index >= len(header) or key not in self.records.get(name, {}):
+                        self.records.setdefault(name, {})[key] = value
         return self.records
 
 
@@ -399,11 +464,8 @@ class SessionMetadata:
             if name not in self.conversations or self.conversations[name].backend != "claude":
                 self.conversations[name] = Transcript(name, "claude")
             transcript = self.conversations[name]
-            records = transcript.reader.read(
-                path, "sessionId", ("customTitle", "aiTitle", "agentName", "cwd"),
-                transcript.consume, transcript.reset)
-            transcript.path = path
-            transcript.update_epoch()
+            transcript.read(path, ("customTitle", "aiTitle", "agentName", "cwd"))
+            records = transcript.reader.records
             record = records.get(name)
             if record:
                 title = record.get("customTitle") or record.get("aiTitle") or record.get("agentName", "")

@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from contextlib import contextmanager
 from unittest.mock import patch
 
 from projector import agent_console, console, recaps, recap_worker, runtime, runtime_backends, session_metadata, watch
@@ -43,6 +44,439 @@ class RecapCase(ConsoleCase):
         return self.console.metadata.conversation(self.root, name, backend)
 
 
+    @contextmanager
+    def transcript_reads(self, path):
+        original = Path.open
+        sizes = []
+        class Counted:
+            def __init__(self, stream): self.stream = stream
+            def __enter__(self): self.stream.__enter__(); return self
+            def __exit__(self, *args): return self.stream.__exit__(*args)
+            def __getattr__(self, name): return getattr(self.stream, name)
+            def read(self, size=-1):
+                value = self.stream.read(size)
+                sizes.append(len(value))
+                return value
+        def opened(value, *args, **kwargs):
+            stream = original(value, *args, **kwargs)
+            return Counted(stream) if value == path else stream
+        with patch.object(Path, 'open', opened):
+            yield sizes
+
+
+class RecapInstructionFiltering(RecapCase):
+    def test_skipped_parent_records_do_not_rewind_completed_history(self):
+        for name, records, parent in (
+                ('direct-parent', [], 'one-reply'),
+                ('metadata-parent', [{'uuid': 'metadata', 'parentUuid': 'one-reply', 'type': 'user',
+                                      'isMeta': True, 'message': {'content': 'Context metadata'}}], 'metadata'),
+                ('system-parent', [{'uuid': 'duration', 'parentUuid': 'one-reply', 'type': 'system',
+                                    'subtype': 'turn_duration'}], 'duration'),
+                ('slash-parent', [
+                    {'uuid': 'caveat', 'parentUuid': 'one-reply', 'type': 'user',
+                     'message': {'content': '<local-command-caveat>Local command output</local-command-caveat>'}},
+                    {'uuid': 'command', 'parentUuid': 'caveat', 'type': 'user',
+                     'message': {'content': '<command-name>/model</command-name><command-args>chosen-model</command-args>'}},
+                    {'uuid': 'stdout', 'parentUuid': 'command', 'type': 'user',
+                     'message': {'content': '<local-command-stdout>Model changed.</local-command-stdout>'}}], 'stdout')):
+            with self.subTest(name=name):
+                path = self.transcript(name)
+                self.exchange(path, name=name)
+                self.append(path, {'sessionId': name, 'type': 'system', 'subtype': 'away_summary', 'content': 'Clock complete.'})
+                before = self.source(name).revision
+                for record in records:
+                    self.append(path, {'sessionId': name, **record})
+                self.append(path, {'sessionId': name, 'uuid': 'next', 'parentUuid': parent, 'type': 'user',
+                                   'message': {'content': 'Add alarms'}})
+                source = self.source(name)
+                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
+                self.assertEqual(('Clock complete.', before, 1), (result.text, source.revision, len(source.history)))
+                self.append(path, {'sessionId': name, 'uuid': 'next-reply', 'parentUuid': 'next', 'type': 'assistant',
+                                   'message': {'content': [{'type': 'text', 'text': 'Alarms added.'}], 'stop_reason': 'end_turn'}})
+                self.assertEqual(['Build a clock', 'Add alarms'],
+                                 [exchange[0]['text'] for exchange in self.source(name).history])
+
+    def test_an_earlier_or_outside_parent_invalidates_recaps_from_an_abandoned_branch(self):
+        for name, parent in (('earlier-parent', 'one-reply'), ('outside-parent', 'outside-the-tail'),
+                             ('older-skipped-parent', 'older-metadata')):
+            with self.subTest(name=name):
+                path = self.transcript(name)
+                self.exchange(path, name=name)
+                self.append(path, {'sessionId': name, 'uuid': 'older-metadata', 'parentUuid': 'one-reply',
+                                   'type': 'user', 'isMeta': True, 'message': {'content': 'Earlier context metadata'}})
+                self.exchange(path, name=name, prompt='Add alarms', turn='two')
+                self.append(path, {'sessionId': name, 'type': 'system', 'subtype': 'away_summary', 'content': 'Alarms added.'})
+                source = self.source(name)
+                cached = recaps.recap(source, source.native)
+                self.append(path, {'sessionId': name, 'uuid': 'branch', 'parentUuid': parent, 'type': 'user',
+                                   'message': {'content': 'Add a stopwatch instead'}})
+                source = self.source(name)
+                self.assertEqual(('Add a stopwatch instead', [], None), (source.request, source.history, source.native))
+                self.assertFalse(recaps.valid(cached, source))
+
+    def test_registered_summaries_drop_tagged_payloads_for_generic_processes(self):
+        write_json(self.folder('generic') / 'agent.json', {
+            'schema_version': 1, 'summary': 'Current work <unknown-event>opaque-id</unknown-event> continues.'})
+        result = self.console.recaps.read('generic', 'shell', str(self.home), self.clock.now)
+        self.assertEqual('Current work continues.', result.text)
+
+    def test_unknown_tagged_blocks_drop_their_payload_and_keep_surrounding_prose(self):
+        path = self.transcript()
+        self.exchange(path, prompt='Fix this. <new-host-event><opaque-id>synthetic-id</opaque-id>Old task</new-host-event> The labels overlap.')
+        self.console.tick()
+        self.assertEqual(('Fix this. The labels overlap.', 'Fix this. The labels overlap.'),
+                         (self.console.sessions['s1'].description.text, self.source().history[0][0]['text']))
+
+    def test_injected_claude_prompts_pause_recaps_but_metadata_does_not_start_a_turn(self):
+        working = 'agent working or completion unknown'
+        for name, text, meta, state, pending in (
+                ('watch', 'PROJECTOR WATCH updated pull request', False, working, False),
+                ('answer', 'ANSWER 3.a', False, working, False),
+                ('command', '<command-message>review</command-message>', False, working, False),
+                ('skill', '<skill>Loaded instructions</skill>', False, working, False),
+                ('notification', '<task-notification><task-id>example-task</task-id><tool-use-id>example-tool</tool-use-id><summary>Old work</summary></task-notification>', False, working, False),
+                ('metadata', '<skill>Loaded instructions</skill>', True, 'refresh queued', True)):
+            with self.subTest(name=name):
+                path = self.transcript(name)
+                self.exchange(path, name=name)
+                revision = self.source(name).revision
+                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
+                self.assertEqual('refresh queued', result.state)
+                self.append(path, {'sessionId': name, 'uuid': 'injected', 'parentUuid': 'one',
+                                   'type': 'user', 'isMeta': meta, 'message': {'content': text}})
+                self.clock.now += recaps.RENEW
+                current = self.source(name)
+                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
+                self.assertEqual((state, 'Build a clock', revision),
+                                 (result.state, result.text, current.revision))
+                self.assertEqual(pending, read_json(self.folder(name) / 'recap-request.json')['pending'])
+                self.append(path, {'sessionId': name, 'type': 'system', 'subtype': 'turn_duration'})
+                self.clock.now += recaps.RENEW
+                self.source(name)
+                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
+                self.assertEqual('refresh queued', result.state)
+                self.assertTrue(read_json(self.folder(name) / 'recap-request.json')['pending'])
+
+    def test_codex_skill_instructions_do_not_replace_the_request_or_enter_recap_history(self):
+        path = self.transcript(backend='codex')
+        self.append(path, {'type': 'session_meta', 'payload': {'id': 's1', 'source': 'cli'}},
+                    {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': 'turn'}},
+                    {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [
+                        {'type': 'input_text', 'text': 'Review the changes'}]}},
+                    {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [
+                        {'type': 'input_text', 'text': '<skill> <name>example:review</name> <path>/plugins/example/SKILL.md</path>Review instructions</skill>'}]}},
+                    {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': [
+                        {'type': 'output_text', 'text': 'Reviewed the changes.'}]}},
+                    {'type': 'event_msg', 'timestamp': watch.stamp(self.clock.now),
+                     'payload': {'type': 'task_complete', 'turn_id': 'turn'}})
+        self.console.tick()
+        source = self.source(backend='codex')
+        self.assertEqual('Review the changes', self.console.sessions['s1'].description.text)
+        self.assertEqual([{'role': 'user', 'text': 'Review the changes'},
+                          {'role': 'assistant', 'text': 'Reviewed the changes.'}], source.history[0])
+        self.assertNotIn('SKILL.md', recaps.prompt(source))
+
+    def test_claude_skill_instructions_cannot_rewind_the_visible_conversation(self):
+        path = self.transcript()
+        self.exchange(path)
+        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary', 'content': 'Clock complete.'})
+        self.console.tick()
+        before = self.source().revision
+        self.append(path, {'sessionId': 's1', 'uuid': 'injected', 'parentUuid': 'one', 'type': 'user',
+                          'message': {'content': '<skills_instructions>Loaded skill instructions</skills_instructions>'}})
+        self.clock.now += 1
+        self.console.tick()
+        self.assertEqual((before, 'Clock complete.'),
+                         (self.source().revision, self.console.sessions['s1'].description.text))
+        self.append(path, {'sessionId': 's1', 'uuid': 'next', 'parentUuid': 'one-reply', 'type': 'user',
+                           'message': {'content': 'Add alarms'}})
+        self.clock.now += 1
+        self.console.tick()
+        self.assertEqual('Clock complete.', self.console.sessions['s1'].description.text)
+
+    def test_existing_instruction_only_recaps_fall_back_to_the_real_request(self):
+        path = self.transcript()
+        self.exchange(path)
+        source = self.source()
+        for summary, action in (('<skill> <name>example:review</name> <path>/plugins/example/SKILL.md</path></skill>', None),
+                                ('Clock complete.', '<skill>Loaded instructions</skill>')):
+            with self.subTest(summary=summary, action=action):
+                cached = recaps.recap(source, {'source': 'generated', 'revision': source.revision,
+                                               'summary': summary, 'next_action': action})
+                write_json(self.folder('s1') / 'recap.json', cached)
+                self.clock.now += 1
+                self.console.tick()
+                self.assertEqual('Build a clock', self.console.sessions['s1'].description.text)
+                self.assertTrue(read_json(self.folder('s1') / 'recap-request.json')['pending'])
+
+    def test_instruction_only_native_recaps_do_not_replace_the_last_good_recap(self):
+        path = self.transcript()
+        self.exchange(path)
+        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary', 'content': 'Clock complete.'})
+        self.console.tick()
+        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary',
+                          'content': '<skill>Loaded instructions</skill>'})
+        self.clock.now += 1
+        self.console.tick()
+        self.assertEqual(('Clock complete.', 'Clock complete.'),
+                         (self.console.sessions['s1'].description.text, read_json(self.folder('s1') / 'recap.json')['summary']))
+
+    def test_generated_recaps_drop_tagged_actions_and_reject_tag_only_summaries(self):
+        with self.assertRaises(recaps.InvalidRecap):
+            recaps.output(json.dumps({'summary': '<skill>Loaded instructions</skill>', 'next_action': None}))
+        result = recaps.output(json.dumps({'summary': 'Review complete.',
+                                          'next_action': '<skills_instructions>Loaded instructions</skills_instructions>'}))
+        self.assertEqual({'summary': 'Review complete.', 'next_action': None}, result)
+
+    def test_tagged_user_content_is_omitted_while_surrounding_prose_remains(self):
+        path = self.transcript()
+        self.exchange(path, prompt='Inspect <widget><name>Clock</name></widget> and fix the layout.')
+        self.console.tick()
+        self.assertEqual('Inspect and fix the layout.', self.console.sessions['s1'].description.text)
+
+
+class RecapAttachments(RecapCase):
+    image = '<image name=[Image #1] path="/attachments/example.png">image data</image>[Image #1]'
+
+    def test_requests_quoting_attachment_syntax_keep_their_explanation(self):
+        for name, text, expected in (
+                ('prefix', 'Explain the pattern <image name=[Image #1] path= that the recap strips', 'Explain the pattern <image name=[Image #1] path= that the recap strips'),
+                ('opening', 'Explain <image name=[Image #1] path="example"> as a literal tag', 'Explain as a literal tag')):
+            with self.subTest(name=name):
+                path = self.transcript(name)
+                self.exchange(path, name=name, prompt=text)
+                source = self.source(name)
+                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
+                self.assertEqual((expected, expected), (result.text, source.history[0][0]['text']))
+
+    def test_image_attachments_keep_the_caption_in_requests_and_recap_history(self):
+        prompt = 'Compare this.\n' + self.image + '\nThe labels overlap.'
+        for name, backend in (('claude-image', 'claude'), ('codex-image', 'codex')):
+            with self.subTest(backend=backend):
+                path = self.transcript(name, backend)
+                if backend == 'claude':
+                    self.exchange(path, name=name, prompt=prompt)
+                else:
+                    self.append(path, {'type': 'session_meta', 'payload': {'id': name, 'source': 'cli'}},
+                                {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': 'turn'}},
+                                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [
+                                    {'type': 'input_text', 'text': 'Compare this.\n<image name=[Image #1] path="/attachments/example.png">'},
+                                    {'type': 'input_image', 'image_url': 'data:image/png;base64,aW1hZ2U='},
+                                    {'type': 'input_text', 'text': '</image>[Image #1]\nThe labels overlap.'}]}},
+                                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': [
+                                    {'type': 'output_text', 'text': 'The labels are fixed.'}]}},
+                                {'type': 'event_msg', 'payload': {'type': 'task_complete', 'turn_id': 'turn'}})
+                source = self.source(name, backend)
+                result = self.console.recaps.read(name, backend, str(self.home), self.clock.now)
+                self.assertEqual(('Compare this. The labels overlap.', 'Compare this. The labels overlap.'),
+                                 (result.text, source.history[0][0]['text']))
+                self.assertNotIn('/attachments/', recaps.prompt(source))
+                self.assertNotIn('<image', recaps.prompt(source))
+
+    def test_image_only_and_truncated_attachments_keep_the_previous_request(self):
+        for name, text in (('image-only', self.image),
+                           ('truncated-image', '<image name=[Image #1] path="/attachments/partial')):
+            with self.subTest(name=name):
+                path = self.transcript(name)
+                self.exchange(path, name=name)
+                before = self.source(name).revision
+                self.append(path, {'sessionId': name, 'uuid': 'next', 'type': 'user', 'message': {'content': text}})
+                source = self.source(name)
+                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
+                self.assertEqual(('Build a clock', before, False), (result.text, source.revision, source.idle))
+
+    def test_cached_attachment_markup_falls_back_to_the_real_request(self):
+        path = self.transcript()
+        self.exchange(path)
+        source = self.source()
+        for summary, action in ((self.image + ' Clock complete.', None),
+                                ('Clock complete.', self.image + ' Add alarms.')):
+            with self.subTest(summary=summary, action=action):
+                cached = recaps.recap(source, {'source': 'generated', 'revision': source.revision,
+                                              'summary': summary, 'next_action': action})
+                write_json(self.folder('s1') / 'recap.json', cached)
+                self.clock.now += recaps.RENEW
+                result = self.console.recaps.read('s1', 'claude', str(self.home), self.clock.now)
+                self.assertEqual('Build a clock', result.text)
+                self.assertTrue(read_json(self.folder('s1') / 'recap-request.json')['pending'])
+
+    def test_native_recaps_drop_attachment_metadata_and_keep_the_caption(self):
+        path = self.transcript()
+        self.exchange(path)
+        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary',
+                          'content': self.image + ' Clock complete.'})
+        self.console.tick()
+        self.assertEqual(('Clock complete.', 'Clock complete.'),
+                         (self.console.sessions['s1'].description.text, read_json(self.folder('s1') / 'recap.json')['summary']))
+
+    def test_generated_recaps_keep_captions_but_reject_attachment_only_summaries(self):
+        result = recaps.output(json.dumps({'summary': self.image + ' Clock complete.',
+                                          'next_action': self.image + ' Add alarms.'}))
+        self.assertEqual({'summary': 'Clock complete.', 'next_action': 'Add alarms.'}, result)
+        with self.assertRaises(recaps.InvalidRecap):
+            recaps.output(json.dumps({'summary': self.image, 'next_action': None}))
+
+
+class RecentRecapHistory(RecapCase):
+    def test_replacing_rewriting_or_truncating_the_file_does_not_restore_old_display_metadata(self):
+        for name in ('replaced', 'rewritten', 'truncated'):
+            with self.subTest(name=name):
+                path = self.transcript(name)
+                registered = read_json(self.folder(name) / 'agent.json')
+                registered['name'] = 'Registered session'
+                write_json(self.folder(name) / 'agent.json', registered)
+                directory = self.home / name
+                directory.mkdir()
+                self.append(path, {'type': 'tool', 'content': 'x' * (80 * 1024)},
+                            {'sessionId': name, 'customTitle': 'Renamed task', 'cwd': str(directory)})
+                self.clock.now += 1
+                self.console.tick()
+                self.assertEqual(('Renamed task', str(directory)),
+                                 (self.console.sessions[name].label, self.console.sessions[name].cwd))
+                replacement = json.dumps({'type': 'api-request', 'content': 'x' * (3 * 1024 * 1024)}) + '\n'
+                if name == 'replaced':
+                    candidate = path.with_suffix('.replacement')
+                    candidate.write_text(replacement)
+                    candidate.replace(path)
+                else:
+                    path.write_text('{}\n' if name == 'truncated' else replacement)
+                self.clock.now += 1
+                self.console.tick()
+                self.assertEqual(('Registered session', str(self.home)),
+                                 (self.console.sessions[name].label, self.console.sessions[name].cwd))
+
+    def test_a_tool_only_jump_preserves_a_warm_rename_and_directory_outside_the_header(self):
+        path = self.transcript()
+        directory = self.home / 'renamed-project'
+        directory.mkdir()
+        self.append(path, {'sessionId': 's1', 'customTitle': 'Original task', 'cwd': str(self.home)},
+                    {'type': 'tool', 'content': 'x' * (80 * 1024)},
+                    {'sessionId': 's1', 'customTitle': 'Renamed task', 'cwd': str(directory)})
+        self.console.tick()
+        self.assertEqual(('Renamed task', str(directory)),
+                         (self.console.sessions['s1'].label, self.console.sessions['s1'].cwd))
+        self.append(path, {'type': 'api-request', 'content': 'x' * (3 * 1024 * 1024)})
+        self.clock.now += 1
+        with self.transcript_reads(path) as sizes:
+            self.console.tick()
+            self.assertEqual(('Renamed task', str(directory)),
+                             (self.console.sessions['s1'].label, self.console.sessions['s1'].cwd))
+            self.assertLessEqual(sum(sizes), session_metadata.READ_BYTES + session_metadata.LOOKBACK_BYTES)
+            before = sum(sizes)
+            self.clock.now += 1
+            self.console.tick()
+            self.assertEqual(before, sum(sizes))
+
+    def test_tool_heavy_cold_and_jumped_tails_find_own_updates_without_generating(self):
+        for name, warm in (('cold-heavy', False), ('jumped-heavy', True)):
+            with self.subTest(name=name):
+                path = self.transcript(name)
+                self.append(path, {'sessionId': name, 'customTitle': 'Current task'},
+                            {'type': 'tool', 'content': 'x' * (3 * 1024 * 1024)},
+                            {'sessionId': name, 'uuid': 'own-update', 'type': 'assistant', 'message': {
+                                'content': [{'type': 'text', 'text': 'I am checking the latest labels.'}], 'stop_reason': 'tool_use'}})
+                if warm:
+                    self.source(name)
+                peer = 'Another Claude session sent a message: <peer-message>Unrelated task update.</peer-message>'
+                self.append(path, {'type': 'api-request', 'content': 'x' * (1536 * 1024)},
+                            {'sessionId': name, 'type': 'last-prompt', 'lastPrompt': peer, 'leafUuid': 'peer'})
+                if warm:
+                    self.append(path, {'sessionId': name, 'uuid': 'peer', 'type': 'user', 'message': {'content': peer}})
+                self.clock.now += 1
+                with self.transcript_reads(path) as sizes:
+                    self.console.tick()
+                    result = self.console.sessions[name].description
+                    self.assertEqual(('I am checking the latest labels.', 'latest agent update', 'Current task'),
+                                     (result.text, result.source, self.console.sessions[name].label))
+                    self.assertLessEqual(sum(sizes), session_metadata.READ_BYTES + 2 * 1024 * 1024)
+                    self.assertFalse(read_json(self.folder(name) / 'recap-request.json')['pending'])
+                    before = sum(sizes)
+                    self.clock.now += 1
+                    self.console.tick()
+                    self.assertEqual(before, sum(sizes))
+
+    def test_a_tool_only_lookback_stops_at_the_cap_and_preserves_the_registered_fallback(self):
+        path = self.transcript()
+        self.append(path, {'type': 'api-request', 'content': 'x' * (4 * 1024 * 1024)})
+        with self.transcript_reads(path) as sizes:
+            self.console.tick()
+            self.assertEqual('Registered goal', self.console.sessions['s1'].description.text)
+            self.assertLessEqual(sum(sizes), session_metadata.READ_BYTES + 2 * 1024 * 1024)
+            before = sum(sizes)
+            self.clock.now += 1
+            self.console.tick()
+            self.assertEqual(before, sum(sizes))
+        self.assertFalse(read_json(self.folder('s1') / 'recap-request.json')['pending'])
+
+    def test_a_recent_completed_reply_is_usable_when_its_request_is_outside_the_tail(self):
+        path = self.transcript()
+        self.append(path, {'sessionId': 's1', 'uuid': 'old-request', 'type': 'user', 'message': {'content': 'Ancient goal'}},
+                    {'type': 'tool', 'content': 'x' * 1024 * 1024},
+                    {'sessionId': 's1', 'uuid': 'recent-reply', 'type': 'assistant', 'message': {
+                        'content': [{'type': 'text', 'text': '<private-payload>opaque-id</private-payload>The latest labels are fixed.'}], 'stop_reason': 'end_turn'}})
+        self.console.tick()
+        source = self.source()
+        self.assertEqual(('The latest labels are fixed.', 'latest agent update', True),
+                         (self.console.sessions['s1'].description.text, self.console.sessions['s1'].description.source, source.idle))
+        self.assertEqual([[{'role': 'assistant', 'text': 'The latest labels are fixed.'}]], source.history)
+        self.assertTrue(read_json(self.folder('s1') / 'recap-request.json')['pending'])
+
+    def test_cold_consoles_start_with_recent_turns_within_the_read_budget(self):
+        for name, backend in (('recent-claude', 'claude'), ('recent-codex', 'codex')):
+            with self.subTest(backend=backend):
+                path = self.transcript(name, backend)
+                if backend == 'claude':
+                    self.exchange(path, name=name, prompt='Ancient goal', turn='old')
+                else:
+                    self.append(path, {'type': 'session_meta', 'payload': {'id': name, 'source': 'cli', 'model_provider': 'openai'}})
+                with path.open('a') as stream:
+                    stream.write((json.dumps({'type': 'tool', 'content': 'x' * 1000}) + '\n') * 4000)
+                if backend == 'claude':
+                    self.exchange(path, name=name, prompt='Fix the latest labels', turn='latest')
+                    self.append(path, {'sessionId': name, 'type': 'system', 'subtype': 'away_summary', 'content': 'Latest labels fixed.'})
+                    expected = 'Latest labels fixed.'
+                else:
+                    self.append(path, {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': 'latest'}},
+                                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Fix the latest labels'}]}},
+                                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Latest labels fixed.'}]}},
+                                {'type': 'event_msg', 'payload': {'type': 'task_complete', 'turn_id': 'latest'}})
+                    expected = 'Fix the latest labels'
+                self.clock.now += 1
+                with self.transcript_reads(path) as sizes:
+                    self.console.tick()
+                source = self.console.metadata.conversation(self.root, name, backend)
+                self.assertEqual((expected, 'Fix the latest labels', True),
+                                 (self.console.sessions[name].description.text, source.request, source.ready))
+                self.assertLessEqual(sum(sizes), session_metadata.READ_BYTES)
+                self.assertNotIn('Ancient goal', recaps.prompt(source))
+
+    def test_cached_completed_revision_survives_a_different_cold_tail_window(self):
+        path = self.transcript()
+        with path.open('a') as stream:
+            stream.write(json.dumps({'type': 'tool', 'content': 'x' * 1024 * 1024}) + '\n')
+        self.exchange(path, prompt='Earlier work', turn='earlier')
+        self.append(path, {'type': 'tool', 'content': 'x' * 160000})
+        self.exchange(path, prompt='Latest work', turn='latest')
+        source = self.source()
+        cached = recaps.recap(source, {'source': 'generated', 'revision': source.revision,
+                                      'summary': 'Latest progress.', 'next_action': None})
+        write_json(self.folder('s1') / 'recap.json', cached)
+        self.append(path, {'type': 'tool', 'content': 'x' * 64000})
+        cold = self.new_console()
+        cold.tick()
+        self.assertEqual('Latest progress.', cold.sessions['s1'].description.text)
+
+    def test_a_large_append_jumps_to_the_latest_completed_turn(self):
+        path = self.transcript()
+        self.exchange(path, prompt='Earlier work')
+        self.console.tick()
+        self.append(path, {'type': 'tool', 'content': 'x' * 1024 * 1024})
+        self.exchange(path, prompt='New work', turn='new')
+        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary', 'content': 'New work complete.'})
+        self.clock.now += 1
+        self.console.tick()
+        self.assertEqual('New work complete.', self.console.sessions['s1'].description.text)
+
 
 class RecapFiles(RecapCase):
     def test_native_recaps_wait_for_complete_records_and_never_cover_later_work(self):
@@ -64,21 +498,25 @@ class RecapFiles(RecapCase):
         self.assertEqual('Alarms complete.', self.console.sessions['s1'].description.text)
         self.assertEqual('native-model', self.source().model)
 
-    def test_a_cold_console_cannot_replace_a_newer_cache_with_partially_loaded_history(self):
+    def test_a_cold_partial_tail_keeps_the_newer_saved_recap(self):
         path = self.transcript()
         self.exchange(path)
         self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary', 'content': 'Old recap'})
-        first = path.stat().st_size
         self.exchange(path, turn='new', prompt='Add alarms')
-        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary', 'content': 'New recap'})
-        self.console.tick()
-        expected = read_json(self.folder('s1') / 'recap.json')
+        source = self.source()
+        cached = recaps.recap(source, {'source': 'generated', 'revision': source.revision,
+                                      'summary': 'New progress.', 'next_action': None})
+        write_json(self.folder('s1') / 'recap.json', cached)
+        with path.open('a') as stream:
+            stream.write('{"sessionId":"s1","type":"system","subtype":"away_summary","content":"New')
         cold = self.new_console()
-        with patch.object(session_metadata, 'READ_BYTES', first):
-            cold.tick()
-            self.assertEqual(expected, read_json(self.folder('s1') / 'recap.json'))
-            self.clock.now += 1
-            cold.tick()
+        cold.tick()
+        self.assertEqual(('New progress.', cached),
+                         (cold.sessions['s1'].description.text, read_json(self.folder('s1') / 'recap.json')))
+        with path.open('a') as stream:
+            stream.write(' recap"}\n')
+        self.clock.now += 1
+        cold.tick()
         self.assertEqual('New recap', cold.sessions['s1'].description.text)
 
     def test_tool_output_does_not_advance_a_revision_and_replacement_invalidates_the_cache(self):
@@ -95,17 +533,15 @@ class RecapFiles(RecapCase):
         self.assertFalse(recaps.valid(cached, self.source()))
         self.assertEqual('Different work', self.console.recaps.read('s1', 'claude', str(self.home), self.clock.now).text)
 
-    def test_large_utf8_records_remain_incremental_and_skip_sidechains_and_injections(self):
+    def test_recent_utf8_turns_skip_old_partial_records_sidechains_and_injections(self):
         path = self.transcript()
         self.exchange(path, prompt='時計' * 1000)
         self.append(path, {'sessionId': 's1', 'isSidechain': True, 'type': 'user', 'message': {'content': 'Secret side task'}},
                     {'sessionId': 's1', 'isSidechain': True, 'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Secret side result'}], 'stop_reason': 'end_turn'}},
                     {'sessionId': 's1', 'type': 'user', 'isMeta': True, 'message': {'content': 'PROJECTOR WATCH event'}})
-        with patch.object(session_metadata, 'READ_BYTES', 512):
-            for _ in range(40):
-                value = self.source()
-                if value.ready:
-                    break
+        self.exchange(path, prompt='Fix 時計 labels', turn='latest')
+        with patch.object(session_metadata, 'READ_BYTES', 2048):
+            value = self.source()
         self.assertTrue(value.ready)
         request = recaps.prompt(value)
         self.assertIn('時計', request)

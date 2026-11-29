@@ -15,6 +15,7 @@ def main():
     case.setUp()
     try:
         (case.home / '.projector.toml').write_text('[console.recaps]\ngenerate=false\n')
+        heavy_path = None
         for index in range(10):
             name = 'clock-' + str(index)
             path = case.transcript(name)
@@ -23,6 +24,13 @@ def main():
             case.exchange(path, name=name)
             case.append(path, {'sessionId': name, 'type': 'system', 'subtype': 'away_summary',
                                'content': 'Clock complete.'})
+            if index == 0:
+                heavy_path = path
+                case.append(path, {'sessionId': name, 'uuid': 'update', 'type': 'assistant', 'message': {
+                    'content': [{'type': 'text', 'text': 'Checking the latest labels.'}], 'stop_reason': 'tool_use'}},
+                    {'type': 'api-request', 'content': 'x' * (1536 * 1024)},
+                    {'sessionId': name, 'uuid': 'peer', 'type': 'user', 'message': {
+                        'content': 'Another Claude session sent a message: <peer-message>Unrelated work.</peer-message>'}})
         original = Path.open
         reads, pass_bytes = [], {}
         pass_number = [0]
@@ -48,12 +56,18 @@ def main():
                 return Counted(stream, path)
             return stream
         finished = threading.Event()
+        startup = []
         def load():
             try:
                 for _ in range(50):
                     pass_number[0] += 1
                     case.clock.now += 1
+                    started = time.perf_counter()
                     case.console.tick()
+                    if pass_number[0] == 1:
+                        assert len(case.console.sessions) == 10
+                        assert all(one.description.text == 'Clock complete.' for one in case.console.sessions.values()), 'Startup displayed old transcript checkpoints'
+                        startup.append((time.perf_counter() - started) * 1000)
             finally:
                 finished.set()
         latencies = []
@@ -75,12 +89,17 @@ def main():
                 case.console.tick()
             idle_reads = len(reads) - before
         assert idle_reads == 0, 'Unchanged histories were opened'
-        assert max(pass_bytes.values()) <= session_metadata.READ_BYTES, 'A metadata pass exceeded its read budget'
+        assert max(pass_bytes.values()) <= session_metadata.READ_BYTES + session_metadata.LOOKBACK_BYTES, 'A metadata pass exceeded its exceptional read budget'
+        normal = [value for (_, path), value in pass_bytes.items() if path != heavy_path]
+        assert max(normal) <= session_metadata.READ_BYTES, 'A normal metadata pass exceeded its read budget'
         assert all(one.description.text == 'Clock complete.' for one in case.console.sessions.values())
         latencies.sort()
-        print(json.dumps({'sessions': len(case.console.sessions), 'large_transcript_mib': 10,
+        print(json.dumps({'sessions': len(case.console.sessions), 'large_transcript_mib': round(heavy_path.stat().st_size / (1024 * 1024), 1),
+                          'startup_ms': round(startup[0], 3),
+                          'startup_max_bytes_per_file': max(value for (number, _), value in pass_bytes.items() if number == 1),
                           'idle_passes': 100, 'idle_history_opens': idle_reads,
                           'max_bytes_per_file_per_pass': max(pass_bytes.values()),
+                          'normal_max_bytes_per_file': max(normal),
                           'input_samples': len(latencies),
                           'input_p95_ms': round(latencies[int(len(latencies) * .95)], 3),
                           'input_max_ms': round(max(latencies), 3)}))

@@ -140,9 +140,15 @@ its error; `r` retries it and `x` removes it once its worker has exited.
 
 The session list describes progress with a saved Claude recap or a locally
 cached recap generated through the session's provider. Until one is ready,
-it shows the latest user request or registered summary. Generic processes
-keep their registered summaries. Inbox questions and requests remain in the
-selected session's panel.
+it shows the latest user request, a recent update from the agent when its
+request is outside the readable tail, or the registered summary. Startup
+reads the recent tail rather than replaying old messages, with one capped
+lookback when tool data fills the normal window. An agent update can appear
+while work continues; generation still waits for a completed exchange.
+Recaps use at most eight recent exchanges. Tagged blocks and their payloads
+are excluded while surrounding plain text stays visible. Generic processes
+keep their registered summaries with the same markup filter. Inbox questions and requests remain
+in the selected session's panel.
 
 Press `p` on an agent row or in an external agent's panel to inspect recap
 source, age, and refresh errors in the footer. Page with Left and Right;

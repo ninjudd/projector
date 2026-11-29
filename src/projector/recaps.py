@@ -50,10 +50,13 @@ def output(text: str) -> dict:
         raise InvalidRecap("The recap summary is empty or exceeds 700 characters")
     if action is not None and (not isinstance(action, str) or len(action) > 200):
         raise InvalidRecap("The recap next action exceeds 200 characters")
-    if not session_metadata.clean(summary):
+    summary = session_metadata.clean(session_metadata.without_markup(summary))
+    action = (session_metadata.clean(session_metadata.without_markup(action)) or None) if action else None
+    if not summary:
         raise InvalidRecap("The recap summary has no visible text")
-    return {"summary": session_metadata.clean(summary),
-            "next_action": session_metadata.clean(action) if action else None}
+    if session_metadata.injected(summary) or (action and session_metadata.injected(action)):
+        raise InvalidRecap("The recap contains host instructions")
+    return {"summary": summary, "next_action": action}
 
 
 def prompt(source: session_metadata.Conversation) -> str:
@@ -97,8 +100,12 @@ def valid(cached: dict, source: session_metadata.Conversation) -> bool:
             and cached.get("backend") == source.backend and cached.get("epoch") == source.epoch
             and isinstance(cached.get("revision"), str) and cached["revision"] in source.revisions
             and isinstance(cached.get("summary"), str) and 0 < len(cached["summary"]) <= 700
+            and session_metadata.without_markup(cached["summary"]) == cached["summary"]
             and bool(session_metadata.clean(cached["summary"]))
-            and (action is None or isinstance(action, str) and len(action) <= 200)
+            and not session_metadata.injected(session_metadata.clean(cached["summary"]))
+            and (action is None or isinstance(action, str) and len(action) <= 200
+                 and session_metadata.without_markup(action) == action
+                 and not session_metadata.injected(session_metadata.clean(action)))
             and number(cached.get("through_at", 0)) and number(cached.get("generated_at", 0)))
 
 
@@ -148,7 +155,7 @@ class Recaps:
 
     def read(self, name: str, backend: str, cwd: str, now: float) -> Description:
         registered = agents.record(self.root, name) or {}
-        fallback = session_metadata.clean(registered.get("summary") or "")
+        fallback = session_metadata.visible(registered.get("summary") or "")
         if backend not in ("claude", "codex"):
             return Description(fallback)
         source = self.metadata.conversation(self.root, name, backend)
@@ -171,7 +178,10 @@ class Recaps:
             text = session_metadata.clean(cached["summary"] + " " + (cached.get("next_action") or ""))
             result = Description(text, cached.get("source", "generated"), cached.get("through_at", 0), "current" if fresh else "refresh waiting")
         else:
-            result = Description(source.request or fallback, "latest request" if source.request else "registered summary")
+            reply = source.reply or (source.history[-1][-1]["text"] if source.history else "")
+            result = Description(source.request or reply or fallback,
+                                 "latest request" if source.request else "latest agent update" if source.reply else
+                                 "latest reply" if reply else "registered summary")
         pending = enabled and not fresh and source.ready and source.idle and bool(source.revision and source.history)
         if now >= self.next_demand.get(name, 0):
             with locked(folder):
