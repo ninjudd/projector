@@ -1,0 +1,310 @@
+diff --git a/docs/cli.md b/docs/cli.md
+index 01bae34a..3d23287a 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -3469,7 +3469,10 @@ The session list has four aligned fields, without headings:
+   saved native Claude recap or the shared local generated recap. Before the
+   first recap, it shows the latest substantive user request, the registered
+   summary, or an empty description. Generic processes show their registered
+-  summaries. Questions and requests stay in the panel.
++  summaries. Skill loads and other host instructions are excluded from
++  request fallbacks and recaps. Image attachment metadata is omitted while
++  the text around the attachment stays visible. Questions and requests stay
++  in the panel.
+ - **Updated** leaves one space at the right edge and shows the age of the most recent
+   Projector activity: the agent registration's update, an inbox file change,
+   a pull request's GitHub update, or a repository inbox update. Polls and
+diff --git a/src/projector/recaps.py b/src/projector/recaps.py
+index ccd5ca90..c50c13b7 100644
+--- a/src/projector/recaps.py
++++ b/src/projector/recaps.py
+@@ -50,10 +50,13 @@ def output(text: str) -> dict:
+         raise InvalidRecap("The recap summary is empty or exceeds 700 characters")
+     if action is not None and (not isinstance(action, str) or len(action) > 200):
+         raise InvalidRecap("The recap next action exceeds 200 characters")
+-    if not session_metadata.clean(summary):
++    summary = session_metadata.clean(session_metadata.without_attachments(summary))
++    action = session_metadata.clean(session_metadata.without_attachments(action)) if action else None
++    if not summary:
+         raise InvalidRecap("The recap summary has no visible text")
+-    return {"summary": session_metadata.clean(summary),
+-            "next_action": session_metadata.clean(action) if action else None}
++    if session_metadata.injected(summary) or (action and session_metadata.injected(action)):
++        raise InvalidRecap("The recap contains host instructions")
++    return {"summary": summary, "next_action": action}
+ 
+ 
+ def prompt(source: session_metadata.Conversation) -> str:
+@@ -97,8 +100,12 @@ def valid(cached: dict, source: session_metadata.Conversation) -> bool:
+             and cached.get("backend") == source.backend and cached.get("epoch") == source.epoch
+             and isinstance(cached.get("revision"), str) and cached["revision"] in source.revisions
+             and isinstance(cached.get("summary"), str) and 0 < len(cached["summary"]) <= 700
++            and session_metadata.without_attachments(cached["summary"]) == cached["summary"]
+             and bool(session_metadata.clean(cached["summary"]))
+-            and (action is None or isinstance(action, str) and len(action) <= 200)
++            and not session_metadata.injected(session_metadata.clean(cached["summary"]))
++            and (action is None or isinstance(action, str) and len(action) <= 200
++                 and session_metadata.without_attachments(action) == action
++                 and not session_metadata.injected(session_metadata.clean(action)))
+             and number(cached.get("through_at", 0)) and number(cached.get("generated_at", 0)))
+ 
+ 
+diff --git a/src/projector/session_metadata.py b/src/projector/session_metadata.py
+index 503f67b2..8af960ca 100644
+--- a/src/projector/session_metadata.py
++++ b/src/projector/session_metadata.py
+@@ -27,12 +27,24 @@ def visible(text: str) -> str:
+     return clean(text)
+ 
+ 
+-def user_text(text: str) -> str:
++def injected(text: str) -> bool:
+     injections = ("PROJECTOR WATCH", "PEER MESSAGE", "PEER REPLY", "ANSWER ", "DONE ", "STARTED ", "UNCLEAR ",
+                   "DECLINED ", "<system-reminder>", "<environment_context>", "<command-message>",
+                   "<local-command-caveat>", "<context_summary>", "# AGENTS.md instructions",
+                   "You are performing a CONTEXT")
+-    if text.lstrip().startswith(injections):
++    text = text.lstrip()
++    return text.startswith(injections) or bool(re.match(r"<(?:skill|skills_instructions)(?:\s|>)", text))
++
++
++def without_attachments(text: str) -> str:
++    image = r"<image\s+name=\[Image #(\d+)\]\s+path=[\"']"
++    text = re.sub(image + r"[^>]*>.*?</image>(?:\s*\[Image #\1\])?", " ", text, flags=re.S)
++    return re.sub(image + r"[^>]*\Z", " ", text, flags=re.S)
++
++
++def user_text(text: str) -> str:
++    text = without_attachments(text)
++    if injected(text):
+         return ""
+     return visible(text)[:8192]
+ 
+@@ -135,7 +147,12 @@ def consume(self, record: dict) -> None:
+             content = message.get("content", [])
+             text = content if isinstance(content, str) else "\n".join(
+                 block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text")
+-            if kind == "user" and not record.get("isMeta") and text:
++            if kind == "user" and record.get("isMeta"):
++                return
++            if kind == "user" and injected(text):
++                self.value.idle = False
++                return
++            if kind == "user" and text:
+                 parent = record.get("parentUuid")
+                 if parent in self.messages and parent != self.last_message:
+                     self.rewind(digest((self.identity, "branch", parent, marker)))
+@@ -148,10 +165,11 @@ def consume(self, record: dict) -> None:
+                 self.finish(marker, record.get("timestamp"))
+             elif kind == "system" and record.get("subtype") == "away_summary":
+                 content = record.get("content")
+-                if isinstance(content, str) and clean(content) and self.value.revision:
++                content = clean(without_attachments(content)) if isinstance(content, str) else ""
++                if content and not injected(content) and self.value.revision:
+                     self.value.native = {"source": "claude-native", "revision": self.value.revision,
+                         "through_at": self.value.through_at, "generated_at": watch.seconds_of(record.get("timestamp")) or 0,
+-                        "summary": clean(content)[:700], "next_action": None}
++                        "summary": content[:700], "next_action": None}
+             elif kind == "system" and record.get("subtype") == "compact_boundary":
+                 self.rewind(marker)
+             if kind in ("user", "assistant") and marker:
+diff --git a/tests/test_recaps.py b/tests/test_recaps.py
+index 1c1e6495..c9e97ebe 100644
+--- a/tests/test_recaps.py
++++ b/tests/test_recaps.py
+@@ -44,6 +44,195 @@ def source(self, name='s1', backend='claude'):
+ 
+ 
+ 
++class RecapInstructionFiltering(RecapCase):
++    def test_injected_claude_prompts_pause_recaps_but_metadata_does_not_start_a_turn(self):
++        working = 'agent working or completion unknown'
++        for name, text, meta, state, pending in (
++                ('watch', 'PROJECTOR WATCH updated pull request', False, working, False),
++                ('answer', 'ANSWER 3.a', False, working, False),
++                ('command', '<command-message>review</command-message>', False, working, False),
++                ('skill', '<skill>Loaded instructions</skill>', False, working, False),
++                ('metadata', '<skill>Loaded instructions</skill>', True, 'refresh queued', True)):
++            with self.subTest(name=name):
++                path = self.transcript(name)
++                self.exchange(path, name=name)
++                revision = self.source(name).revision
++                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
++                self.assertEqual('refresh queued', result.state)
++                self.append(path, {'sessionId': name, 'uuid': 'injected', 'parentUuid': 'one',
++                                   'type': 'user', 'isMeta': meta, 'message': {'content': text}})
++                self.clock.now += recaps.RENEW
++                current = self.source(name)
++                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
++                self.assertEqual((state, 'Build a clock', revision),
++                                 (result.state, result.text, current.revision))
++                self.assertEqual(pending, read_json(self.folder(name) / 'recap-request.json')['pending'])
++                self.append(path, {'sessionId': name, 'type': 'system', 'subtype': 'turn_duration'})
++                self.clock.now += recaps.RENEW
++                self.source(name)
++                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
++                self.assertEqual('refresh queued', result.state)
++                self.assertTrue(read_json(self.folder(name) / 'recap-request.json')['pending'])
++
++    def test_codex_skill_instructions_do_not_replace_the_request_or_enter_recap_history(self):
++        path = self.transcript(backend='codex')
++        self.append(path, {'type': 'session_meta', 'payload': {'id': 's1', 'source': 'cli'}},
++                    {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': 'turn'}},
++                    {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [
++                        {'type': 'input_text', 'text': 'Review the changes'}]}},
++                    {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [
++                        {'type': 'input_text', 'text': '<skill> <name>example:review</name> <path>/plugins/example/SKILL.md</path>Review instructions</skill>'}]}},
++                    {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': [
++                        {'type': 'output_text', 'text': 'Reviewed the changes.'}]}},
++                    {'type': 'event_msg', 'timestamp': watch.stamp(self.clock.now),
++                     'payload': {'type': 'task_complete', 'turn_id': 'turn'}})
++        self.console.tick()
++        source = self.source(backend='codex')
++        self.assertEqual('Review the changes', self.console.sessions['s1'].description.text)
++        self.assertEqual([{'role': 'user', 'text': 'Review the changes'},
++                          {'role': 'assistant', 'text': 'Reviewed the changes.'}], source.history[0])
++        self.assertNotIn('SKILL.md', recaps.prompt(source))
++
++    def test_claude_skill_instructions_cannot_rewind_the_visible_conversation(self):
++        path = self.transcript()
++        self.exchange(path)
++        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary', 'content': 'Clock complete.'})
++        self.console.tick()
++        before = self.source().revision
++        self.append(path, {'sessionId': 's1', 'uuid': 'injected', 'parentUuid': 'one', 'type': 'user',
++                          'message': {'content': '<skills_instructions>Loaded skill instructions</skills_instructions>'}})
++        self.clock.now += 1
++        self.console.tick()
++        self.assertEqual((before, 'Clock complete.'),
++                         (self.source().revision, self.console.sessions['s1'].description.text))
++        self.append(path, {'sessionId': 's1', 'uuid': 'next', 'parentUuid': 'one-reply', 'type': 'user',
++                           'message': {'content': 'Add alarms'}})
++        self.clock.now += 1
++        self.console.tick()
++        self.assertEqual('Clock complete.', self.console.sessions['s1'].description.text)
++
++    def test_existing_instruction_only_recaps_fall_back_to_the_real_request(self):
++        path = self.transcript()
++        self.exchange(path)
++        source = self.source()
++        for summary, action in (('<skill> <name>example:review</name> <path>/plugins/example/SKILL.md</path></skill>', None),
++                                ('Clock complete.', '<skill>Loaded instructions</skill>')):
++            with self.subTest(summary=summary, action=action):
++                cached = recaps.recap(source, {'source': 'generated', 'revision': source.revision,
++                                               'summary': summary, 'next_action': action})
++                write_json(self.folder('s1') / 'recap.json', cached)
++                self.clock.now += 1
++                self.console.tick()
++                self.assertEqual('Build a clock', self.console.sessions['s1'].description.text)
++                self.assertTrue(read_json(self.folder('s1') / 'recap-request.json')['pending'])
++
++    def test_instruction_only_native_recaps_do_not_replace_the_last_good_recap(self):
++        path = self.transcript()
++        self.exchange(path)
++        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary', 'content': 'Clock complete.'})
++        self.console.tick()
++        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary',
++                          'content': '<skill>Loaded instructions</skill>'})
++        self.clock.now += 1
++        self.console.tick()
++        self.assertEqual(('Clock complete.', 'Clock complete.'),
++                         (self.console.sessions['s1'].description.text, read_json(self.folder('s1') / 'recap.json')['summary']))
++
++    def test_generated_recaps_reject_host_instructions_in_either_output_field(self):
++        for summary, action in (('<skill>Loaded instructions</skill>', None),
++                                ('Review complete.', '<skills_instructions>Loaded instructions</skills_instructions>')):
++            with self.subTest(summary=summary, action=action), self.assertRaises(recaps.InvalidRecap):
++                recaps.output(json.dumps({'summary': summary, 'next_action': action}))
++
++    def test_actual_user_markup_remains_visible_in_the_request_fallback(self):
++        path = self.transcript()
++        self.exchange(path, prompt='<widget><name>Clock</name></widget>')
++        self.console.tick()
++        self.assertEqual('<widget><name>Clock</name></widget>', self.console.sessions['s1'].description.text)
++
++
++class RecapAttachments(RecapCase):
++    image = '<image name=[Image #1] path="/attachments/example.png">image data</image>[Image #1]'
++
++    def test_requests_quoting_attachment_syntax_keep_their_explanation(self):
++        for name, text in (
++                ('prefix', 'Explain the pattern <image name=[Image #1] path= that the recap strips'),
++                ('opening', 'Explain <image name=[Image #1] path="example"> as a literal tag')):
++            with self.subTest(name=name):
++                path = self.transcript(name)
++                self.exchange(path, name=name, prompt=text)
++                source = self.source(name)
++                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
++                self.assertEqual((text, text), (result.text, source.history[0][0]['text']))
++
++    def test_image_attachments_keep_the_caption_in_requests_and_recap_history(self):
++        prompt = 'Compare this.\n' + self.image + '\nThe labels overlap.'
++        for name, backend in (('claude-image', 'claude'), ('codex-image', 'codex')):
++            with self.subTest(backend=backend):
++                path = self.transcript(name, backend)
++                if backend == 'claude':
++                    self.exchange(path, name=name, prompt=prompt)
++                else:
++                    self.append(path, {'type': 'session_meta', 'payload': {'id': name, 'source': 'cli'}},
++                                {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': 'turn'}},
++                                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [
++                                    {'type': 'input_text', 'text': 'Compare this.\n<image name=[Image #1] path="/attachments/example.png">'},
++                                    {'type': 'input_image', 'image_url': 'data:image/png;base64,aW1hZ2U='},
++                                    {'type': 'input_text', 'text': '</image>[Image #1]\nThe labels overlap.'}]}},
++                                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': [
++                                    {'type': 'output_text', 'text': 'The labels are fixed.'}]}},
++                                {'type': 'event_msg', 'payload': {'type': 'task_complete', 'turn_id': 'turn'}})
++                source = self.source(name, backend)
++                result = self.console.recaps.read(name, backend, str(self.home), self.clock.now)
++                self.assertEqual(('Compare this. The labels overlap.', 'Compare this. The labels overlap.'),
++                                 (result.text, source.history[0][0]['text']))
++                self.assertNotIn('/attachments/', recaps.prompt(source))
++                self.assertNotIn('<image', recaps.prompt(source))
++
++    def test_image_only_and_truncated_attachments_keep_the_previous_request(self):
++        for name, text in (('image-only', self.image),
++                           ('truncated-image', '<image name=[Image #1] path="/attachments/partial')):
++            with self.subTest(name=name):
++                path = self.transcript(name)
++                self.exchange(path, name=name)
++                before = self.source(name).revision
++                self.append(path, {'sessionId': name, 'uuid': 'next', 'type': 'user', 'message': {'content': text}})
++                source = self.source(name)
++                result = self.console.recaps.read(name, 'claude', str(self.home), self.clock.now)
++                self.assertEqual(('Build a clock', before, False), (result.text, source.revision, source.idle))
++
++    def test_cached_attachment_markup_falls_back_to_the_real_request(self):
++        path = self.transcript()
++        self.exchange(path)
++        source = self.source()
++        for summary, action in ((self.image + ' Clock complete.', None),
++                                ('Clock complete.', self.image + ' Add alarms.')):
++            with self.subTest(summary=summary, action=action):
++                cached = recaps.recap(source, {'source': 'generated', 'revision': source.revision,
++                                              'summary': summary, 'next_action': action})
++                write_json(self.folder('s1') / 'recap.json', cached)
++                self.clock.now += recaps.RENEW
++                result = self.console.recaps.read('s1', 'claude', str(self.home), self.clock.now)
++                self.assertEqual('Build a clock', result.text)
++                self.assertTrue(read_json(self.folder('s1') / 'recap-request.json')['pending'])
++
++    def test_native_recaps_drop_attachment_metadata_and_keep_the_caption(self):
++        path = self.transcript()
++        self.exchange(path)
++        self.append(path, {'sessionId': 's1', 'type': 'system', 'subtype': 'away_summary',
++                          'content': self.image + ' Clock complete.'})
++        self.console.tick()
++        self.assertEqual(('Clock complete.', 'Clock complete.'),
++                         (self.console.sessions['s1'].description.text, read_json(self.folder('s1') / 'recap.json')['summary']))
++
++    def test_generated_recaps_keep_captions_but_reject_attachment_only_summaries(self):
++        result = recaps.output(json.dumps({'summary': self.image + ' Clock complete.',
++                                          'next_action': self.image + ' Add alarms.'}))
++        self.assertEqual({'summary': 'Clock complete.', 'next_action': 'Add alarms.'}, result)
++        with self.assertRaises(recaps.InvalidRecap):
++            recaps.output(json.dumps({'summary': self.image, 'next_action': None}))
++
++
+ class RecapFiles(RecapCase):
+     def test_native_recaps_wait_for_complete_records_and_never_cover_later_work(self):
+         path = self.transcript()

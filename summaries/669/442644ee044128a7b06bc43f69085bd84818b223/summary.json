@@ -1,0 +1,110 @@
+{
+ "version": 1,
+ "name": "Recap host markup filtering",
+ "project": "console/recaps",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 669,
+  "title": "Keep host markup out of session recaps",
+  "head": "442644ee044128a7b06bc43f69085bd84818b223",
+  "headRef": "console-recap-markup",
+  "base": "ea5923424ecc06411f1da91327308e252cd46de7",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "The Projector console describes each agent session in one line. That line is a <b>recap</b>, a short summary of the conversation that Claude Code saved or that Projector generated. Before the first recap exists, it is the session's latest user request. Projector builds both from the session's transcript, the file of records that Claude Code or Codex writes as the conversation goes.",
+   "Hosts write more than the person's words into the transcript as user records. When a skill loads, its full instructions arrive as a user record wrapped in <code>&lt;skill&gt;</code> or <code>&lt;skills_instructions&gt;</code> XML. When the person attaches an image, the host wraps it in an <code>&lt;image name=[Image #1] path=…&gt;</code> tag that names a local file path. Projector already skipped a list of known injections, such as watch events and system reminders, but not these, so a session's description could turn into a skill's XML or an image's file path.",
+   "This pull request applies two filters in every place a description can come from: the request fallback, the history sent to recap generation, Claude's saved native recaps, generated recap output, and recaps already cached on disk.",
+   "<ol><li><b>Host instructions are skipped.</b> The injection test now also recognizes the two skill tags.</li><li><b>Image attachment wrappers are removed.</b> The text around the image stays. A message that held only an image, or whose attachment opening was cut off, keeps the previous request. A request that quotes the attachment syntax as text stays visible.</li></ol>"
+  ],
+  "cards": [
+   {
+    "id": "terms",
+    "title": "Terms",
+    "html": "<ul class=\"tight\"><li><b>Injected record</b>: a user-role transcript record that the host or Projector wrote, not the person.</li><li><b>Native recap</b>: a summary Claude Code saved in its transcript as an <code>away_summary</code> record.</li><li><b>Generated recap</b>: a summary Projector asks the session's model for, cached in <code>recap.json</code>.</li><li><b>Idle</b>: the transcript shows no turn in progress; recap generation waits for it.</li><li><b>Attachment wrapper</b>: the <code>&lt;image …&gt;…&lt;/image&gt;</code> markup and the <code>[Image #N]</code> label a host writes around an attached image.</li></ul>"
+   },
+   {
+    "id": "review",
+    "title": "Review state",
+    "html": "<ul class=\"tight\"><li>The first review's P2 finding, that an injected Claude prompt no longer marked the session as working, is fixed in <code>d26a39c</code>.</li><li>The second review suggested narrowing the truncated-attachment rule so a request quoting the opening stays visible. <code>442644e</code> does that.</li><li>No finding thread is open. <code>tests.test_recaps</code>, 270 hook tests, plugin validation, and CI <code>check</code> pass at this head.</li></ul>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "filter",
+   "title": "Recognize host instructions and attachments",
+   "kicker": "Tests for injected text and image wrappers, applied as transcripts are read",
+   "intro": [
+    "<code>injected</code> is the one test for host-written text. It keeps the earlier list of prefixes and adds a regular expression for a leading <code>&lt;skill</code> or <code>&lt;skills_instructions</code> tag, followed by whitespace or <code>&gt;</code>. Other XML that a person types, such as <code>&lt;widget&gt;</code>, still counts as a request.",
+    "<code>without_attachments</code> removes each complete image wrapper with the <code>[Image #N]</code> label that follows it. It also removes an opening tag that the text cuts off before its closing <code>&gt;</code>, as a truncated transcript read can. Both patterns need a quote after <code>path=</code>, so a request that mentions <code>path=</code> or quotes a complete opening tag as prose keeps its words. <code>user_text</code> applies it before the injection test, so a message that held only an image leaves the request as it was.",
+    "The Claude reader now returns early for an injected or <code>isMeta</code> user record, so neither can replace the request or trigger the branch check that rewinds history when a record's parent is not the last message. An injected record still marks the session as working, as <code>Transcript.start</code> did at the base, so recap generation waits for the turn to end. An <code>isMeta</code> record does not, because it starts no turn. Native recaps lose their attachment wrappers, and one that is only instructions is skipped, so the previous native recap stays."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "src/projector/session_metadata.py",
+     "note": "Splits <code>injected</code> out of <code>user_text</code>, adds <code>without_attachments</code>, and uses both in <code>Transcript.consume</code>.",
+     "checks": [
+      {
+       "kind": "verify",
+       "line": 153,
+       "text": "An injected Claude prompt marks the session as working before it returns. The <code>watch</code>, <code>answer</code>, <code>command</code>, and <code>skill</code> subtests of <code>test_injected_claude_prompts_pause_recaps_but_metadata_does_not_start_a_turn</code> check that a queued recap pauses until <code>turn_duration</code>, and they pass."
+      },
+      {
+       "kind": "verify",
+       "line": 36,
+       "text": "The regex matches only a leading <code>&lt;skill</code> or <code>&lt;skills_instructions</code> tag; <code>test_actual_user_markup_remains_visible_in_the_request_fallback</code> keeps <code>&lt;widget&gt;</code> visible, and it passes."
+      },
+      {
+       "kind": "context",
+       "line": 42,
+       "text": "This rule drops only an opening tag that never reaches <code>&gt;</code>. An opening tag that closes with <code>&gt;</code> but has no <code>&lt;/image&gt;</code> after it stays visible, so a request quoting the tag as text keeps its words. The Codex reader joins the text blocks around the image, so its wrappers arrive closed."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "recaps",
+   "title": "Reject recaps that hold host markup",
+   "kicker": "Generated output and cached files are checked too",
+   "intro": [
+    "A recap generated before this change, or one a model wrote while echoing a skill or an attachment, can already hold host markup. <code>output</code> now removes attachment wrappers from the summary and the next action, cleans them, and raises <code>InvalidRecap</code> when the summary is left empty or either field is injected. <code>valid</code> rejects a cached <code>recap.json</code> that holds an attachment wrapper or instructions, so the console falls back to the real request and queues a new recap."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "src/projector/recaps.py",
+     "note": "Adds the attachment and injection checks to <code>output</code> and <code>valid</code>.",
+     "checks": [
+      {
+       "kind": "context",
+       "text": "<code>valid</code> also decides <code>preferred</code>, so an injected cached recap now loses to a native one, and <code>recap_worker</code> regenerates instead of reusing it."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tests-docs",
+   "title": "Tests and documentation",
+   "kicker": "Synthetic transcripts for each path, and one sentence in the CLI guide",
+   "intro": [
+    "<code>RecapInstructionFiltering</code> and <code>RecapAttachments</code> build Claude and Codex transcripts and saved recap files in temporary state. Each test fails if its filter is removed: a skill record replacing a request or rewinding history, an injected prompt leaving the session idle, an instruction-only native or cached recap winning, generated output passing with instructions in either field, and an image's path or tag reaching a request, the recap history, or a recap."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "tests/test_recaps.py",
+     "note": "Adds <code>RecapInstructionFiltering</code> (seven tests) and <code>RecapAttachments</code> (six tests), including requests that quote attachment syntax."
+    },
+    {
+     "path": "docs/cli.md",
+     "note": "The session list's description field now says skill loads and image attachment metadata are excluded."
+    }
+   ]
+  }
+ ]
+}
