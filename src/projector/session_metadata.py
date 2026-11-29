@@ -293,7 +293,7 @@ class SessionMetadata:
         self.managed: dict[str, tuple[tuple, Conversation]] = {}
 
     def conversation(self, root: Path, name: str, backend: str) -> Conversation:
-        from . import codex_watch, runtime
+        from . import agents, codex_watch, runtime
         from .inbox import read_json
         folder = watch.session_folder(root, name)
         current = runtime.record(folder)
@@ -305,11 +305,12 @@ class SessionMetadata:
                 stat = database.stat()
             except OSError:
                 return Conversation(name, backend)
-            signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns, current.get("state"), current.get("generation"))
+            model = current.get("model") or (agents.record(root, name) or {}).get("model") or ""
+            signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns, current.get("state"), current.get("generation"), model)
             if name in self.managed and self.managed[name][0] == signature:
                 return self.managed[name][1]
             value = Conversation(name, backend, epoch=digest((stat.st_ino, current.get("launch"), current.get("generation"))),
-                                 model=current.get("model") or "", provider=current.get("provider") or "")
+                                 model=model, provider=current.get("provider") or "")
             try:
                 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.1) as db:
                     db.row_factory = sqlite3.Row

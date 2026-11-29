@@ -158,6 +158,7 @@ class RecapFiles(RecapCase):
     def test_managed_completion_uses_execution_outcomes_without_adding_commands(self):
         folder = self.folder('managed')
         store = Store(folder)
+        write_json(folder / 'agent.json', {'schema_version': 1, 'model': 'chosen-model'})
         write_json(folder / 'runtime.json', {'owner': 'managed', 'backend': 'codex', 'state': 'ready', 'launch': 'launch'})
         store.enqueue('one', 'Build a clock', [])
         store.begin('one', 'worker')
@@ -167,6 +168,7 @@ class RecapFiles(RecapCase):
         store.finish('one', 'worker', 'completed')
         value = self.source('managed', 'codex')
         self.assertTrue(value.idle)
+        self.assertEqual('chosen-model', value.model)
         self.assertEqual('The clock works', value.history[0][1]['text'])
         self.console.recaps.read('managed', 'codex', str(self.home), self.clock.now)
         self.assertEqual([command['id'] for command in before], [command['id'] for command in store.commands()])
