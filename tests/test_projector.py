@@ -3263,12 +3263,43 @@ class UpgradeCheckTests(unittest.TestCase):
             saved = os.dup(1)
             os.dup2(installer_output.fileno(), 1)
             try:
-                code, stdout, stderr = self.invoke(*(["--force"] if force else []), *targets)
+                code, stdout, self.stderr = self.invoke(*(["--force"] if force else []), *targets)
             finally:
                 os.dup2(saved, 1)
                 os.close(saved)
         rows = [line for line in stdout.splitlines() if not line.startswith("init-")]
         return code, rows
+
+    def steps(self) -> list[str]:
+        """The lines `upgrade` printed on stderr to say what it waits for."""
+
+        return [line for line in self.stderr.splitlines() if line.endswith("...") or line.startswith("+ ")]
+
+    def test_each_slow_step_says_what_it_waits_for(self) -> None:
+        # The bug: `codex plugin list` took over a minute inside the status
+        # check, and the upgrade printed nothing until it finished, so it
+        # looked hung.
+        self.current_release()
+        installer = "https://raw.githubusercontent.com/ninjudd/projector/v0.9.0/install.sh"
+
+        code, rows = self.upgrade(force=False)
+
+        self.assertEqual((0, "current"), (code, rows[0].split()[0]))
+        self.assertEqual([
+            "finding the newest release of ninjudd/projector...",
+            f"downloading the installer from {installer}...",
+            "comparing what is installed with the v0.9.0 release...",
+        ], self.steps())
+
+        code, rows = self.upgrade("cli")
+
+        self.assertEqual((0, ["verified"]), (code, [row.split()[0] for row in rows]))
+        self.assertEqual([
+            "finding the newest release of ninjudd/projector...",
+            f"downloading the installer from {installer}...",
+            f"+ curl -fsSL {installer} | PROJECTOR_REF=v0.9.0 bash -s -- cli",
+            "checking what this upgrade installed against the v0.9.0 release...",
+        ], self.steps())
 
     def test_an_install_that_matches_its_release_says_so(self) -> None:
         self.newest_release(gh="v0.9.0")
