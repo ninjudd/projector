@@ -1,0 +1,132 @@
+diff --git a/docs/cli.md b/docs/cli.md
+index f4a11853..245db90f 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -1314,6 +1314,22 @@ How it upgrades depends on where pip recorded that the command came from:
+   (`PROJECTOR_GH_COMMAND` names another `gh`), and with GitHub's anonymous
+   API otherwise. It prints the equivalent
+   `curl ... | PROJECTOR_REF=<tag> bash -s -- <targets>` command on stderr.
++  Before each slow step it also prints a line on stderr that says what it
++  waits for:
++
++  ```text
++  finding the newest release of ninjudd/projector...
++  downloading the installer from https://raw.githubusercontent.com/ninjudd/projector/v0.9.0/install.sh...
++  comparing what is installed with the v0.9.0 release...
++  checking what this upgrade installed against the v0.9.0 release...
++  ```
++
++  The first line comes before the lookup, so `PROJECTOR_REF` skips it. The
++  third comes before the `status` that decides whether to
++  [skip the install](#skip-an-install-that-is-already-current), and the
++  fourth before the `status` that
++  [checks it](#check-the-install-against-the-release). These lines go to
++  stderr only, so stdout gets no new lines.
+ - **A checkout**: `pipx` installs a copy of the source, so a checkout that
+   moves on leaves the installed command and plugins behind. `upgrade` runs
+   the checkout's `install.sh`, prints that command on stderr, and ends with a
+diff --git a/src/projector/cli.py b/src/projector/cli.py
+index 38d2ddfd..9dda74ba 100644
+--- a/src/projector/cli.py
++++ b/src/projector/cli.py
+@@ -190,6 +190,7 @@ def release_installer(record: dict) -> ReleaseInstaller:
+         environment["PROJECTOR_REPO"] = repository
+     tag, reason = environment.get("PROJECTOR_REF"), ""
+     if not tag:
++        upgrade_step(f"finding the newest release of {repository}")
+         tag, reason = release_tag(repository)
+     if tag:
+         environment["PROJECTOR_REF"] = tag
+@@ -215,6 +216,12 @@ def raw_url(repository: str, ref: str) -> str:
+     return f"https://raw.githubusercontent.com/{repository}/{ref}"
+ 
+ 
++def upgrade_step(text: str) -> None:
++    """Say on stderr what `upgrade` waits for next, since a host's `plugin list` alone can take a minute."""
++
++    print(f"{text}...", file=sys.stderr, flush=True)
++
++
+ def fetch_installer(url: str, target: Path) -> None:
+     try:
+         with urlopen(url, timeout=30) as response:
+@@ -410,7 +417,9 @@ def check_release(script: Path, environment: dict[str, str], targets: list[str],
+     scopes = TARGET_SCOPES.get(targets[0] if targets else "all")
+     if scopes is None:
+         return None
+-    return compare_release(installer_status(script, environment), scopes, release_name(tag))
++    release = release_name(tag)
++    upgrade_step(f"checking what this upgrade installed against {release}")
++    return compare_release(installer_status(script, environment), scopes, release)
+ 
+ 
+ def current_install(script: Path, environment: dict[str, str], targets: list[str],
+@@ -434,8 +443,9 @@ def current_install(script: Path, environment: dict[str, str], targets: list[str
+     scopes = TARGET_SCOPES.get(target)
+     if scopes is None:
+         return None
+-    rows = installer_status(script, environment)
+     release = release_name(tag)
++    upgrade_step(f"comparing what is installed with {release}")
++    rows = installer_status(script, environment)
+     if rows is None or compare_release(rows, scopes, release).rows[0][0] != "verified":
+         return None
+     hosts = scopes - {"cli"}
+@@ -476,6 +486,7 @@ def run_installer(record: dict, targets: list[str], skip_current: bool) -> tuple
+     url, environment, tag = release_installer(record)
+     with tempfile.TemporaryDirectory(prefix="projector-upgrade-") as scratch:
+         script = Path(scratch) / "install.sh"
++        upgrade_step(f"downloading the installer from {url}")
+         fetch_installer(url, script)
+         current = current_install(script, environment, targets, tag) if skip_current else None
+         if current is not None:
+diff --git a/tests/test_projector.py b/tests/test_projector.py
+index aec51b92..2fcdf538 100644
+--- a/tests/test_projector.py
++++ b/tests/test_projector.py
+@@ -3263,13 +3263,44 @@ def upgrade(self, *targets: str, force: bool = True) -> tuple[int, list[str]]:
+             saved = os.dup(1)
+             os.dup2(installer_output.fileno(), 1)
+             try:
+-                code, stdout, stderr = self.invoke(*(["--force"] if force else []), *targets)
++                code, stdout, self.stderr = self.invoke(*(["--force"] if force else []), *targets)
+             finally:
+                 os.dup2(saved, 1)
+                 os.close(saved)
+         rows = [line for line in stdout.splitlines() if not line.startswith("init-")]
+         return code, rows
+ 
++    def steps(self) -> list[str]:
++        """The lines `upgrade` printed on stderr to say what it waits for."""
++
++        return [line for line in self.stderr.splitlines() if line.endswith("...") or line.startswith("+ ")]
++
++    def test_each_slow_step_says_what_it_waits_for(self) -> None:
++        # The bug: `codex plugin list` took over a minute inside the status
++        # check, and the upgrade printed nothing until it finished, so it
++        # looked hung.
++        self.current_release()
++        installer = "https://raw.githubusercontent.com/ninjudd/projector/v0.9.0/install.sh"
++
++        code, rows = self.upgrade(force=False)
++
++        self.assertEqual((0, "current"), (code, rows[0].split()[0]))
++        self.assertEqual([
++            "finding the newest release of ninjudd/projector...",
++            f"downloading the installer from {installer}...",
++            "comparing what is installed with the v0.9.0 release...",
++        ], self.steps())
++
++        code, rows = self.upgrade("cli")
++
++        self.assertEqual((0, ["verified"]), (code, [row.split()[0] for row in rows]))
++        self.assertEqual([
++            "finding the newest release of ninjudd/projector...",
++            f"downloading the installer from {installer}...",
++            f"+ curl -fsSL {installer} | PROJECTOR_REF=v0.9.0 bash -s -- cli",
++            "checking what this upgrade installed against the v0.9.0 release...",
++        ], self.steps())
++
+     def test_an_install_that_matches_its_release_says_so(self) -> None:
+         self.newest_release(gh="v0.9.0")
+         self.left(release="0.9.0", cli_version="0.9.0", plugins="0.9.0")
