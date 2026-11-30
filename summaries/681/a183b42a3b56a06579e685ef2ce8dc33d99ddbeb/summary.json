@@ -1,0 +1,68 @@
+{
+ "version": 1,
+ "name": "Upgrade progress lines",
+ "project": "",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 681,
+  "title": "Say what project upgrade waits for before each slow step",
+  "head": "a183b42a3b56a06579e685ef2ce8dc33d99ddbeb",
+  "headRef": "upgrade-progress",
+  "base": "5630d93066740bad0b95b55f4acd221877e1c9ae",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "<code>project upgrade</code> updates the installed <code>project</code> command and the Projector plugins for Claude Code and Codex. For an install from a release, it looks up the newest release on GitHub, downloads that release's <code>install.sh</code>, and runs the installer's <code>status</code> to compare what is installed with the release. It runs <code>status</code> once before installing, to skip an install that would change nothing, and once after, to check the result.",
+   "<code>status</code> asks each host for its plugins with <code>claude plugin list --json</code> and <code>codex plugin list --json</code>, and one run of the Codex command took over a minute. The upgrade printed nothing during that time, so it looked hung.",
+   "This pull request adds <code>upgrade_step</code>, which prints one line on stderr, ending in <code>...</code>, before each of those slow steps. Stdout keeps only the installer's rows and the release check's rows, so anything that reads them sees no change. A checkout install prints no new lines, and neither does the lookup when <code>PROJECTOR_REF</code> already names the release.",
+   "<pre>finding the newest release of ninjudd/projector...\ndownloading the installer from https://raw.githubusercontent.com/ninjudd/projector/v0.11.0/install.sh...\ncomparing what is installed with the v0.11.0 release...</pre>"
+  ],
+  "cards": [
+   {
+    "id": "review",
+    "title": "Review so far",
+    "html": "<ul class=\"tight\"><li>The first Projector review asked for one change: describe the new stderr lines, and the promise that stdout stays the same, in the Upgrade section of <code>docs/cli.md</code>.</li><li>CI's <code>check</code> job and the plugin validations passed at this head.</li></ul>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "progress",
+   "title": "Progress lines before each slow step",
+   "kicker": "One helper, called before the release lookup, the download, and each status check",
+   "intro": [
+    "A <em>release install</em> is one that pip recorded as coming from a release archive or a Git URL, not from a local checkout. Only that path does the slow steps, so only that path gets the new lines.",
+    "<code>upgrade_step</code> prints its text and <code>...</code> to stderr, and flushes it, so the line appears before the call that follows it blocks. The calls are in <code>release_installer</code> (the lookup), <code>run_installer</code> (the download), <code>current_install</code> (the <code>status</code> before an install), and <code>check_release</code> (the <code>status</code> after one)."
+   ],
+   "checks": [
+    {
+     "kind": "context",
+     "text": "When a plugin is newer than the published release, the retry loop in <code>run_upgrade</code> runs <code>run_installer</code> again, so the lookup and download lines print again on each attempt."
+    }
+   ],
+   "files": [
+    {
+     "path": "src/projector/cli.py",
+     "note": "Adds <code>upgrade_step</code> and calls it before the four slow steps. In <code>current_install</code>, it moves the <code>installer_status</code> call below the line that names the release.",
+     "checks": [
+      {
+       "kind": "flag",
+       "line": 222,
+       "text": "Open review finding: the Upgrade section of <code>docs/cli.md</code> lists what a release install prints on stderr, but not these new lines, and not that stdout carries only the rows. <code>CLAUDE.md</code> asks for living documentation to change with the behavior it describes."
+      },
+      {
+       "kind": "verify",
+       "line": 447,
+       "text": "This line comes after the <code>TARGET_SCOPES</code> check, so <code>project upgrade status</code>, which has no scopes, returns before printing it. I traced this by reading the code."
+      }
+     ]
+    },
+    {
+     "path": "tests/test_projector.py",
+     "note": "<code>test_each_slow_step_says_what_it_waits_for</code> checks the stderr lines and their order, once for an install that is already current and once for a forced <code>cli</code> install, where the line for the check after the install follows the <code>+ curl</code> line."
+    }
+   ]
+  }
+ ]
+}
