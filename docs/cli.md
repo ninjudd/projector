@@ -1328,8 +1328,8 @@ How it upgrades depends on where pip recorded that the command came from:
   third comes before the `status` that decides whether to
   [skip the install](#skip-an-install-that-is-already-current), and the
   fourth before the `status` that
-  [checks it](#check-the-install-against-the-release). Stdout carries only
-  the installer's output and the rows those checks print.
+  [checks it](#check-the-install-against-the-release). These lines go to
+  stderr only, so stdout gets no new lines.
 - **A checkout**: `pipx` installs a copy of the source, so a checkout that
   moves on leaves the installed command and plugins behind. `upgrade` runs
   the checkout's `install.sh`, prints that command on stderr, and ends with a
