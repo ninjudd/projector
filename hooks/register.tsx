@@ -33,6 +33,8 @@ import {
   type Subscribed,
   type SubscriptionRole,
   type TrackedPr,
+  unenterableWorktree,
+  worktreePathOf,
 } from './parse'
 import {
   ASK_DESCRIPTION,
@@ -1731,6 +1733,15 @@ export const register: Register = on => {
     }
     return ran
   }).catch(($, e, next) => next(e))
+
+  // Claude Code puts an EnterWorktree whose `path` holds no checkout to a
+  // person, and the mode never settles that ask, so an unattended session
+  // waits on it. Refusing at once hands the model the way that needs no one.
+  on('tool.check', { tool: 'EnterWorktree' }, async ($, e, next) => {
+    const path = worktreePathOf(e.input)
+    if (path === undefined || (await $.fs.exists(`${path}/.git`))) return next(e)
+    return { decision: 'deny', reason: unenterableWorktree(path) }
+  })
 
   on('prompt.submit', async ($, e, next) => {
     // A prompt sent from the terminal means the prompt has the keyboard, even

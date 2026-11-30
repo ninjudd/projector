@@ -255,3 +255,15 @@ export function watchRootOf(env: Env): string | undefined {
 
 /** The daemon's last result for a pull request, which it files under the repository's name in lowercase. */
 export const cachePathOf = (root: string, pr: TrackedPr) => `${root}/cache/${pr.repo}/pulls/${pr.number}.json`
+
+/** The `path` an `EnterWorktree` call names, or undefined when it creates a worktree by `name` instead. */
+export function worktreePathOf(input: unknown): string | undefined {
+  return isRecord(input) && typeof input.path === 'string' && input.path !== '' ? input.path : undefined
+}
+
+/** What the model reads when `EnterWorktree` names a `path` that holds no checkout yet. */
+export const unenterableWorktree = (path: string) =>
+  `${path} holds no checkout yet, so entering it would wait on a permission prompt that an unattended session ` +
+  'has nobody to answer. Create the worktree with EnterWorktree `name` instead, after ExitWorktree `keep` when ' +
+  'the session is already in one, then run `git fetch origin` and reset the empty branch onto the fetched ' +
+  'default branch. Enter a worktree by `path` only once an earlier turn has created it.'

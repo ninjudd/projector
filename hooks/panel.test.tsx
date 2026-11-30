@@ -6185,6 +6185,23 @@ test('passes the output of a push, a new pull request, or a stack command to pro
   await ui.unmount()
 })
 
+test('refuses EnterWorktree on a path that holds no checkout, and leaves every other entry to the engine', async ($, on) => {
+  const CHECKOUT = '/w/.claude/worktrees/made'
+  on('fs.exists', ($, e) => ({ value: e.path === `${CHECKOUT}/.git` }))
+  on('tool.check', { tool: 'EnterWorktree' }, () => ({ decision: 'allow' as const }))
+  const check = (input: Record<string, string>) => $.tool.check({ tool: 'EnterWorktree', input })
+
+  // Claude Code asks a person about a path that does not exist yet, as when the `git worktree add` sent beside
+  // the call was refused, and nobody may be there to answer.
+  const missing = await check({ path: '/w/.claude/worktrees/unmade' })
+  expect(missing.decision).toBe('deny')
+  expect(missing.reason).toContain('/w/.claude/worktrees/unmade holds no checkout yet')
+  expect(missing.reason).toContain('EnterWorktree `name`')
+
+  expect((await check({ path: CHECKOUT })).decision).toBe('allow')
+  expect((await check({ name: 'fresh' })).decision).toBe('allow')
+})
+
 test('a new subscription shows a panel you hid, and one the panel knew keeps it hidden', async ($, on) => {
   const session = watchWorld(on, {
     files: {

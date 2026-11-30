@@ -125,6 +125,13 @@ reviewer would want to know about, and each item waiting in your inbox.
 Every other rule still holds: it opens pull requests and never merges them,
 and it asks before an action that is hard to undo.
 
+A permission prompt left open stops such a session until you come back. In
+Claude Code, entering a worktree by a `path` that holds no checkout yet
+raises one, as happens when the agent creates the worktree with
+`git worktree add` in the same step. Projector's mod refuses that
+`EnterWorktree` call at once and tells the agent to create the worktree by
+`name` instead, so the session keeps going without the prompt.
+
 When you are done with a session, run `/projector:cleanup` before you shut
 it down. It checks each thing you asked the session for against evidence
 that it was delivered, such as a pull request URL, and looks for work left
