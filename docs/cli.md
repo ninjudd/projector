@@ -1314,6 +1314,22 @@ How it upgrades depends on where pip recorded that the command came from:
   (`PROJECTOR_GH_COMMAND` names another `gh`), and with GitHub's anonymous
   API otherwise. It prints the equivalent
   `curl ... | PROJECTOR_REF=<tag> bash -s -- <targets>` command on stderr.
+  Before each slow step it also prints a line on stderr that says what it
+  waits for:
+
+  ```text
+  finding the newest release of ninjudd/projector...
+  downloading the installer from https://raw.githubusercontent.com/ninjudd/projector/v0.9.0/install.sh...
+  comparing what is installed with the v0.9.0 release...
+  checking what this upgrade installed against the v0.9.0 release...
+  ```
+
+  The first line comes before the lookup, so `PROJECTOR_REF` skips it. The
+  third comes before the `status` that decides whether to
+  [skip the install](#skip-an-install-that-is-already-current), and the
+  fourth before the `status` that
+  [checks it](#check-the-install-against-the-release). Stdout carries only
+  the installer's output and the rows those checks print.
 - **A checkout**: `pipx` installs a copy of the source, so a checkout that
   moves on leaves the installed command and plugins behind. `upgrade` runs
   the checkout's `install.sh`, prints that command on stderr, and ends with a
