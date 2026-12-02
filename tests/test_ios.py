@@ -93,13 +93,14 @@ if name == "xcodebuild":
     elif "-showdestinations" in args:
         if scenario.get("destinations_error"):
             sys.exit(scenario["destinations_error"])
-        print("Available destinations for the MyApp Development scheme:")
+        print(scenario.get("destinations_heading", "Available destinations for the MyApp Development scheme:"))
         print("    { platform:macOS, arch:arm64, variant:Designed for [iPad,iPhone], id:MAC, name:My Mac }")
         if scenario.get("catalyst"):
             print("    { platform:macOS, arch:" + scenario.get("mac_arch", "arm64") +
                   ", variant:Mac Catalyst, id:MAC, name:My Mac }")
-        print("Ineligible destinations for the MyApp Development scheme:")
-        print("    { platform:macOS, variant:Mac Catalyst, id:unavailable, name:Any Mac, error:Not supported }")
+        if scenario.get("ineligible", True):
+            print("Ineligible destinations for the MyApp Development scheme:")
+            print("    { platform:macOS, variant:Mac Catalyst, id:unavailable, name:Any Mac, error:Not supported }")
     elif "-showBuildSettings" in args:
         print(json.dumps([
             {"target": "MyAppTests", "buildSettings": {"PRODUCT_TYPE": "com.apple.product-type.bundle.unit-test"}},
@@ -658,6 +659,16 @@ class LaunchTests(IosCase):
 
         build = self.builds()[0]
         self.assertEqual("platform=macOS,arch=x86_64,variant=Mac Catalyst",
+                         build[build.index("-destination") + 1])
+
+    def test_mac_detects_catalyst_in_a_compatible_destinations_inventory(self) -> None:
+        self.scenario({"catalyst": True, "ineligible": False,
+                       "destinations_heading": 'Destinations compatible with the "MyApp Development" scheme:'})
+
+        self.succeeds("build", "feature", "--mac", "--no-install")
+
+        build = self.builds()[0]
+        self.assertEqual("platform=macOS,arch=arm64,variant=Mac Catalyst",
                          build[build.index("-destination") + 1])
 
     def test_the_bundle_id_reaches_applescript_as_an_argument_never_as_source(self) -> None:

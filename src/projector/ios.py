@@ -341,7 +341,7 @@ def mac_destination(project: Path, scheme: str, derived: Path, ipad: bool) -> st
     listing = tool(["xcodebuild", "-showdestinations", *project_args(project), "-scheme", scheme,
                     "-derivedDataPath", str(derived)])
     arch = platform.machine()
-    available = listing.partition("Available destinations for")[2].partition("Ineligible destinations for")[0]
+    available = listing.partition("Ineligible destinations")[0]
     for entry in re.findall(r"\{([^{}\n]*)\}", available):
         fields = dict(part.strip().split(":", 1) for part in entry.split(",") if ":" in part)
         fields = {key.strip(): value.strip() for key, value in fields.items()}
