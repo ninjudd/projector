@@ -85,9 +85,21 @@ if name == "xcrun":
 if name == "xcodebuild":
     project = Path(option("-project") if "-project" in args else option("-workspace"))
     products = Path(option("-derivedDataPath") if "-derivedDataPath" in args else "DerivedData")
-    products = products / "Build" / "Products" / "Debug-iphoneos"
+    variant = "Debug-maccatalyst" if "-destination" in args and "variant=Mac Catalyst" in option("-destination") \
+        else "Debug-iphoneos"
+    products = products / "Build" / "Products" / variant
     if "-list" in args:
         print(json.dumps({"project": {"name": project.stem, "schemes": scenario["schemes"]}}))
+    elif "-showdestinations" in args:
+        if scenario.get("destinations_error"):
+            sys.exit(scenario["destinations_error"])
+        print("Available destinations for the MyApp Development scheme:")
+        print("    { platform:macOS, arch:arm64, variant:Designed for [iPad,iPhone], id:MAC, name:My Mac }")
+        if scenario.get("catalyst"):
+            print("    { platform:macOS, arch:" + scenario.get("mac_arch", "arm64") +
+                  ", variant:Mac Catalyst, id:MAC, name:My Mac }")
+        print("Ineligible destinations for the MyApp Development scheme:")
+        print("    { platform:macOS, variant:Mac Catalyst, id:unavailable, name:Any Mac, error:Not supported }")
     elif "-showBuildSettings" in args:
         print(json.dumps([
             {"target": "MyAppTests", "buildSettings": {"PRODUCT_TYPE": "com.apple.product-type.bundle.unit-test"}},
@@ -100,6 +112,8 @@ if name == "xcodebuild":
         if scenario.get("build_status", 0) == 0:
             app = products / "MyApp.app"
             app.mkdir(parents=True, exist_ok=True)
+            if "variant=Mac Catalyst" in option("-destination"):
+                (app / "Contents").mkdir(exist_ok=True)
             # Like Xcode's automatic signing, a build for one device adds it to the team's profile when the team
             # has it, or registers it first when the build allows that and the account's role can, and a build
             # for any device signs with the profile as it stands.
@@ -226,6 +240,9 @@ class IosCase(unittest.TestCase):
         github = mock.patch.object(review, "run_gh", self.github)
         github.start()
         self.addCleanup(github.stop)
+        architecture = mock.patch.object(ios.platform, "machine", return_value="arm64")
+        architecture.start()
+        self.addCleanup(architecture.stop)
 
     def clone(self, name: str) -> Path:
         path = self.tmp / name
@@ -588,6 +605,60 @@ class LaunchTests(IosCase):
         self.assertEqual("Wrapper/MyApp.app", os.readlink(wrapper / "WrappedBundle"))
         self.assertTrue((wrapper / "Wrapper" / "MyApp.app" / "commit.txt").exists())
         self.assertEqual([], self.installed())
+
+    def test_mac_builds_and_reopens_catalyst_without_an_ipad_wrapper(self) -> None:
+        self.succeeds("build", "feature", "--mac-ipad")
+        self.scenario({"catalyst": True, "running": [True, False]})
+        sha = self.push("feature", "native app")
+
+        out = self.succeeds("build", "feature", "--mac", "--no-install")
+        self.succeeds("install", "feature", "--mac")
+
+        build = self.builds()[-1]
+        self.assertEqual("platform=macOS,arch=arm64,variant=Mac Catalyst",
+                         build[build.index("-destination") + 1])
+        self.assertIn("Mac Catalyst", out)
+        launched = self.state / "mac" / "MyApp.app"
+        self.assertEqual(["open", str(launched)], self.calls("open")[-1])
+        self.assertTrue((launched / "Contents").is_dir())
+        self.assertFalse((launched / "Wrapper").exists())
+        self.assertFalse((launched / "WrappedBundle").exists())
+        self.assertEqual(sha, (launched / "commit.txt").read_text().strip())
+        self.assertTrue(any("tell application id (item 1 of argv) to quit" in call
+                            for call in self.calls("osascript")))
+        self.assertEqual([], self.installed())
+
+    def test_mac_ipad_overrides_an_available_catalyst_destination(self) -> None:
+        self.scenario({"catalyst": True})
+        self.succeeds("build", "feature", "--mac")
+
+        self.succeeds("build", "feature", "--mac-ipad")
+
+        build = self.builds()[-1]
+        self.assertEqual("platform=macOS,arch=arm64,variant=Designed for iPad",
+                         build[build.index("-destination") + 1])
+        wrapper = self.state / "mac" / "MyApp.app"
+        self.assertEqual("Wrapper/MyApp.app", os.readlink(wrapper / "WrappedBundle"))
+        self.assertFalse((wrapper / "Contents").exists())
+
+    def test_a_destination_lookup_failure_stops_before_building(self) -> None:
+        self.scenario({"destinations_error": "error: Unable to resolve package dependencies"})
+
+        code, _, err = self.project("build", "feature", "--mac")
+
+        self.assertEqual(1, code)
+        self.assertIn("Unable to resolve package dependencies", err)
+        self.assertEqual([], self.builds())
+        self.assertEqual([], self.calls("open"))
+
+    def test_mac_builds_catalyst_for_an_intel_mac(self) -> None:
+        self.scenario({"catalyst": True, "mac_arch": "x86_64"})
+        with mock.patch("platform.machine", return_value="x86_64"):
+            self.succeeds("build", "feature", "--mac", "--no-install")
+
+        build = self.builds()[0]
+        self.assertEqual("platform=macOS,arch=x86_64,variant=Mac Catalyst",
+                         build[build.index("-destination") + 1])
 
     def test_the_bundle_id_reaches_applescript_as_an_argument_never_as_source(self) -> None:
         self.scenario({"running": [True, False], "bundle_id": 'com.example.my"app'})

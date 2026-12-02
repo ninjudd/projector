@@ -5495,6 +5495,8 @@ project ios build 12                  # pull request 12, installed and opened on
 project ios build feature/login       # a branch
 project ios build 12 --no-install     # build only, for any device
 project ios build 12 --no-install --iphone  # build only, for the connected iPhone
+project ios build 12 --mac            # prefer Mac Catalyst, otherwise Designed for iPad
+project ios build 12 --mac-ipad       # force Designed for iPad even when Catalyst is available
 project ios install 12                # put pull request 12's kept build on the device again
 project ios devices                   # paired devices, and which can take an install
 project ios crashes                   # the app's newest crash reports, copied and summarized
@@ -5522,7 +5524,14 @@ Each of `build`, `install`, `crashes`, and `logs` takes these options:
 | `--app <app>` | Uses that app instead of the default one. |
 | `--device <name-or-UDID>` | Uses that paired device. |
 | `--iphone`, `--ipad` | Uses the one connected iPhone, or the one connected iPad. |
-| `--mac` | Builds the app as Designed for iPad and opens it on this Mac, quitting the copy that is running. `crashes` and `logs` read this Mac instead of a device. |
+| `--mac` | Builds for Mac Catalyst when Xcode lists it as available for this Mac, otherwise Designed for iPad, and opens the app here. `install` opens the kept build, and `crashes` and `logs` read this Mac instead of a device. |
+
+`build` also takes `--mac-ipad`, which forces Designed for iPad. It cannot
+be combined with `--mac` or a device option. Mac builds print the selected
+variant before building. Catalyst apps open as native Mac bundles, while
+Designed for iPad apps use an iOS app wrapper. Both quit the running copy
+first. A target keeps the variant you built most recently; `install --mac`
+opens that kept variant without building or choosing another.
 
 Without a device option, the commands use the one device that is connected,
 and refuse none or several with the list of paired devices. `build` checks
