@@ -828,7 +828,7 @@ def target_device(mac: bool, wanted: Optional[str], kind: Optional[str]) -> Opti
 
 def build(checkout: Path, text: str, *, app: Optional[str], project_setting: Optional[str], wanted: Optional[str],
           kind: Optional[str], mac: bool, install: bool, verbose: bool, allow_untrusted: bool,
-          mac_ipad: bool = False) -> None:
+          mac_ipad: bool) -> None:
     require_tools()
     repo = review.origin_repo(checkout)
     state = state_for(repo)
