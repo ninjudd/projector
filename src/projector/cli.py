@@ -190,6 +190,7 @@ def release_installer(record: dict) -> ReleaseInstaller:
         environment["PROJECTOR_REPO"] = repository
     tag, reason = environment.get("PROJECTOR_REF"), ""
     if not tag:
+        upgrade_step(f"finding the newest release of {repository}")
         tag, reason = release_tag(repository)
     if tag:
         environment["PROJECTOR_REF"] = tag
@@ -213,6 +214,12 @@ def release_repository(record: dict) -> str:
 
 def raw_url(repository: str, ref: str) -> str:
     return f"https://raw.githubusercontent.com/{repository}/{ref}"
+
+
+def upgrade_step(text: str) -> None:
+    """Say on stderr what `upgrade` waits for next, since a host's `plugin list` alone can take a minute."""
+
+    print(f"{text}...", file=sys.stderr, flush=True)
 
 
 def fetch_installer(url: str, target: Path) -> None:
@@ -410,7 +417,9 @@ def check_release(script: Path, environment: dict[str, str], targets: list[str],
     scopes = TARGET_SCOPES.get(targets[0] if targets else "all")
     if scopes is None:
         return None
-    return compare_release(installer_status(script, environment), scopes, release_name(tag))
+    release = release_name(tag)
+    upgrade_step(f"checking what this upgrade installed against {release}")
+    return compare_release(installer_status(script, environment), scopes, release)
 
 
 def current_install(script: Path, environment: dict[str, str], targets: list[str],
@@ -434,8 +443,9 @@ def current_install(script: Path, environment: dict[str, str], targets: list[str
     scopes = TARGET_SCOPES.get(target)
     if scopes is None:
         return None
-    rows = installer_status(script, environment)
     release = release_name(tag)
+    upgrade_step(f"comparing what is installed with {release}")
+    rows = installer_status(script, environment)
     if rows is None or compare_release(rows, scopes, release).rows[0][0] != "verified":
         return None
     hosts = scopes - {"cli"}
@@ -476,6 +486,7 @@ def run_installer(record: dict, targets: list[str], skip_current: bool) -> tuple
     url, environment, tag = release_installer(record)
     with tempfile.TemporaryDirectory(prefix="projector-upgrade-") as scratch:
         script = Path(scratch) / "install.sh"
+        upgrade_step(f"downloading the installer from {url}")
         fetch_installer(url, script)
         current = current_install(script, environment, targets, tag) if skip_current else None
         if current is not None:
