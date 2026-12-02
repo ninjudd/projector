@@ -1,0 +1,107 @@
+{
+ "version": 1,
+ "name": "Mac Catalyst builds",
+ "project": "ios",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 684,
+  "title": "Prefer Mac Catalyst for Mac builds and add an iPad override",
+  "head": "c32e3a5a2d78ba9ffab1c1f1cd034bcfd3a098d4",
+  "headRef": "mac-catalyst-destination",
+  "base": "5630d93066740bad0b95b55f4acd221877e1c9ae",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "<code>project ios</code> builds a branch's iOS app in a worktree of its own, keeps the build, and puts it on a device. With <code>--mac</code>, it runs the app on this Mac instead. An iOS app can run on a Mac in two ways: as <b>Designed for iPad</b>, the unchanged iPhone and iPad binary that Apple silicon Macs run, or as <b>Mac Catalyst</b>, a native Mac build of the same code that a project has to opt in to.",
+   "Before this change, <code>--mac</code> always built Designed for iPad, so a project that supports Catalyst could not get its native Mac build through the command. The launcher also wrapped every kept app the way macOS needs to open an iOS app, which is the wrong layout for a Catalyst app.",
+   "The change makes <code>build --mac</code> ask Xcode which destinations the scheme can build for, and choose Catalyst when it is available for this Mac's architecture. It falls back to Designed for iPad otherwise. A new <code>--mac-ipad</code> option forces Designed for iPad. The launcher now opens a Catalyst app directly and keeps the wrapper for Designed for iPad apps."
+  ],
+  "cards": [
+   {
+    "id": "terms",
+    "title": "Terms",
+    "html": "<ul class=\"tight\"><li><b>Destination</b>: the <code>-destination</code> string <code>xcodebuild</code> builds for, such as <code>platform=macOS,arch=arm64,variant=Mac Catalyst</code>.</li><li><b>Variant</b>: which of the two Mac builds a destination asks for, Mac Catalyst or Designed for iPad.</li><li><b>Kept build</b>: the copy of a built app that <code>project ios</code> saves per target, so <code>install</code> can open it again without building.</li><li><b>Wrapper</b>: the folder macOS needs around an iOS app, with the app in <code>Wrapper/</code> and a <code>WrappedBundle</code> link to it.</li></ul>"
+   },
+   {
+    "id": "review",
+    "title": "Review so far",
+    "html": "<p>One Projector review of this head found no blocking problem and signed it off. It suggested dropping the unused default on <code>build</code>'s <code>mac_ipad</code> parameter.</p>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "choose",
+   "title": "Choosing the Mac variant",
+   "kicker": "How build --mac picks Catalyst or Designed for iPad, and how the option reaches it",
+   "intro": [
+    "<code>build --mac</code> now runs <code>xcodebuild -showdestinations</code> for the chosen scheme before it reads the build settings. It reads only the destinations Xcode lists as available, which come before the <code>Ineligible destinations</code> heading, and looks for one whose platform is <code>macOS</code>, whose architecture matches this Mac's, and whose variant is <code>Mac Catalyst</code>. When it finds one, it builds for Catalyst. Otherwise it builds Designed for iPad, as before.",
+    "<code>--mac-ipad</code> skips the lookup and builds Designed for iPad. The command line passes it into <code>build</code> as its own flag, and also counts it as a Mac build, so the rest of the command takes the Mac path. The build line now names the variant, such as <code>Building MyApp Development for this Mac (Mac Catalyst)</code>."
+   ],
+   "checks": [
+    {
+     "kind": "verify",
+     "text": "The chosen destination also goes to <code>read_product</code>, so the product path and bundle ID come from the build settings for that variant. Traced in <code>build</code>."
+    }
+   ],
+   "files": [
+    {
+     "path": "src/projector/ios.py",
+     "note": "<code>mac_destination</code> parses Xcode's destination list. <code>open_on_mac</code> chooses how to lay out the kept app. <code>build</code> wires the destination in and prints the variant.",
+     "checks": [
+      {
+       "kind": "context",
+       "text": "Each destination is a brace-delimited list of <code>key:value</code> pairs. The Designed for iPad entry reads <code>variant:Designed for [iPad,iPhone]</code>, and its inner comma leaves a fragment with no colon, which the parse skips.",
+       "line": 345
+      },
+      {
+       "kind": "context",
+       "text": "A kept app with a <code>Contents</code> folder is a Mac bundle, which opens directly. Any other app is an iOS app and gets the wrapper. The previous install is removed first either way, so switching variants leaves nothing of the other layout behind.",
+       "line": 606
+      },
+      {
+       "kind": "context",
+       "text": "<code>platform.machine()</code> gives this Mac's architecture, <code>arm64</code> on Apple silicon and <code>x86_64</code> on Intel, so an Intel Mac can build Catalyst too.",
+       "line": 343
+      }
+     ]
+    },
+    {
+     "path": "src/projector/cli.py",
+     "note": "Adds <code>--mac-ipad</code> to <code>build</code> only, in the group that already makes <code>--mac</code>, <code>--device</code>, <code>--iphone</code>, and <code>--ipad</code> exclusive, and treats it as a Mac build.",
+     "checks": [
+      {
+       "kind": "verify",
+       "text": "<code>--mac-ipad</code> is added to the same mutually exclusive group as <code>--mac</code> and the device options, so argparse refuses the combinations the documentation forbids. Read in <code>add_ios_parser</code>.",
+       "line": 1455
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "docs-tests",
+   "title": "Documentation and tests",
+   "kicker": "The CLI reference, and tests that stand in for Xcode",
+   "intro": [
+    "<code>docs/cli.md</code> documents the new preference and <code>--mac-ipad</code>, and says that <code>install --mac</code> reopens whichever variant was built last for the target. The tests run the CLI against stand-ins for Apple's tools. The <code>xcodebuild</code> stand-in now prints a destination list, which a scenario can change to offer Catalyst, use another heading, leave out the ineligible section, or fail. A Catalyst build gets a <code>Contents</code> folder, like a real Mac app."
+   ],
+   "checks": [
+    {
+     "kind": "verify",
+     "text": "<code>tests.test_ios</code>, <code>tests.test_permissions</code>, and <code>tests.test_packaging</code> pass at this head, run in the review's worktree."
+    }
+   ],
+   "files": [
+    {
+     "path": "docs/cli.md"
+    },
+    {
+     "path": "tests/test_ios.py",
+     "note": "New cases cover Catalyst on Apple silicon and Intel, the iPad override, reopening a kept Catalyst build, a second heading format, and a failed destination lookup."
+    }
+   ]
+  }
+ ]
+}
