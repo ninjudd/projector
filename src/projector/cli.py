@@ -1460,7 +1460,11 @@ def add_ios_parser(subcommands) -> None:
             where.add_argument("--ipad", action="store_const", const="iPad", dest="kind",
                                help="the one connected iPad")
             where.add_argument("--mac", action="store_true",
-                               help="this Mac, which runs the app as Designed for iPad")
+                               help="this Mac, preferring Mac Catalyst when available" if name == "build"
+                                    else "this Mac instead of a device")
+            if name == "build":
+                where.add_argument("--mac-ipad", action="store_true",
+                                   help="this Mac, forcing Designed for iPad instead of Mac Catalyst")
         return parsed
 
     build = command("build", "fetch a branch or a pull request's head, build its app, keep the build, and "
@@ -1515,11 +1519,13 @@ def run_ios(arguments: argparse.Namespace) -> int:
         return 0
     config = load_config(checkout)
     app = arguments.app or config.setting("ios.app")
-    where = {"app": app, "wanted": arguments.device, "kind": arguments.kind, "mac": arguments.mac}
+    where = {"app": app, "wanted": arguments.device, "kind": arguments.kind,
+             "mac": arguments.mac or getattr(arguments, "mac_ipad", False)}
     output = ios_output(config, checkout)
     if command == "build":
         ios.build(checkout, arguments.target, project_setting=config.setting("ios.project"), install=arguments.install,
-                  verbose=arguments.verbose, allow_untrusted=arguments.allow_untrusted, **where)
+                  verbose=arguments.verbose, allow_untrusted=arguments.allow_untrusted,
+                  mac_ipad=arguments.mac_ipad, **where)
     elif command == "install":
         ios.install(checkout, arguments.target, **where)
     elif command == "crashes":

@@ -7,6 +7,7 @@ import collections
 import glob
 import json
 import os
+import platform
 import plistlib
 import re
 import shutil
@@ -334,6 +335,21 @@ def choose_scheme(project: Path, app: str) -> str:
                    f"{', '.join(schemes) or 'none'}. Pass one as --app")
 
 
+def mac_destination(project: Path, scheme: str, derived: Path, ipad: bool) -> str:
+    if ipad:
+        return MAC_DESTINATION
+    listing = tool(["xcodebuild", "-showdestinations", *project_args(project), "-scheme", scheme,
+                    "-derivedDataPath", str(derived)])
+    arch = platform.machine()
+    available = listing.partition("Ineligible destinations")[0]
+    for entry in re.findall(r"\{([^{}\n]*)\}", available):
+        fields = dict(part.strip().split(":", 1) for part in entry.split(",") if ":" in part)
+        fields = {key.strip(): value.strip() for key, value in fields.items()}
+        if (fields.get("platform"), fields.get("arch"), fields.get("variant")) == ("macOS", arch, "Mac Catalyst"):
+            return f"platform=macOS,arch={arch},variant=Mac Catalyst"
+    return MAC_DESTINATION
+
+
 def read_product(project: Path, scheme: str, destination: str, derived: Path) -> Product:
     entries = json.loads(tool(["xcodebuild", "-showBuildSettings", "-json", *project_args(project),
                                "-scheme", scheme, "-destination", destination, "-derivedDataPath", str(derived)]))
@@ -571,8 +587,8 @@ def running(bundle_id: str) -> bool:
 
 def open_on_mac(state: State, kept: Kept) -> None:
     """Open the kept build on this Mac. Every build of an app shares one bundle ID, so `open` would bring
-    forward a copy already running, which therefore quits first. macOS opens an iOS app only from a wrapper:
-    a folder named like an app that holds it in `Wrapper/` beside a `WrappedBundle` link to it."""
+    forward a copy already running, which therefore quits first. A Catalyst app opens as a native Mac bundle;
+    an iOS app needs a wrapper holding it in `Wrapper/` beside a `WrappedBundle` link to it."""
     bundle_id = kept.record["bundle_id"]
     if running(bundle_id):
         tool(app_script("tell application id (item 1 of argv) to quit", bundle_id))
@@ -583,13 +599,17 @@ def open_on_mac(state: State, kept: Kept) -> None:
                                f"`project ios install {kept.record['target']} --mac`")
             time.sleep(1)
     name = kept.record["product"]
-    wrapper = state.mac / name
-    if wrapper.exists():
-        shutil.rmtree(wrapper)
-    (wrapper / "Wrapper").mkdir(parents=True)
-    copy_app(kept.app_path, wrapper / "Wrapper" / name)
-    (wrapper / "WrappedBundle").symlink_to(f"Wrapper/{name}")
-    tool(["open", str(wrapper)])
+    installed = state.mac / name
+    if installed.exists():
+        shutil.rmtree(installed)
+    state.mac.mkdir(parents=True, exist_ok=True)
+    if (kept.app_path / "Contents").is_dir():
+        copy_app(kept.app_path, installed)
+    else:
+        (installed / "Wrapper").mkdir(parents=True)
+        copy_app(kept.app_path, installed / "Wrapper" / name)
+        (installed / "WrappedBundle").symlink_to(f"Wrapper/{name}")
+    tool(["open", str(installed)])
     print(f"Opened {kept.described} on this Mac.")
 
 
@@ -807,7 +827,8 @@ def target_device(mac: bool, wanted: Optional[str], kind: Optional[str]) -> Opti
 
 
 def build(checkout: Path, text: str, *, app: Optional[str], project_setting: Optional[str], wanted: Optional[str],
-          kind: Optional[str], mac: bool, install: bool, verbose: bool, allow_untrusted: bool) -> None:
+          kind: Optional[str], mac: bool, install: bool, verbose: bool, allow_untrusted: bool,
+          mac_ipad: bool) -> None:
     require_tools()
     repo = review.origin_repo(checkout)
     state = state_for(repo)
@@ -819,10 +840,12 @@ def build(checkout: Path, text: str, *, app: Optional[str], project_setting: Opt
         name = app or project.stem
         scheme = choose_scheme(project, name)
         # Building for the device, rather than any device, lets automatic signing add it to the profile.
-        destination = MAC_DESTINATION if mac else f"id={device.udid}" if device else DEVICE_DESTINATION
+        destination = mac_destination(project, scheme, state.derived, mac_ipad) if mac else \
+            f"id={device.udid}" if device else DEVICE_DESTINATION
         product = read_product(project, scheme, destination, state.derived)
         commit = review.git("-C", str(state.worktree), "log", "-1", "--format=%h %s")
-        built_for = " for this Mac" if mac else f" for {device.name}" if device else ""
+        variant = destination.partition("variant=")[2]
+        built_for = f" for this Mac ({variant})" if mac else f" for {device.name}" if device else ""
         print(f"Building {scheme}{built_for} from {target.branch} at {commit}", flush=True)
         # A device the team has never seen gets registered with it, as Xcode does when it runs the app there.
         register = ["-allowProvisioningDeviceRegistration"] if device else []
