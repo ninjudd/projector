@@ -4,6 +4,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import os
 import socket
 import struct
 import subprocess
@@ -16,7 +17,8 @@ from unittest import mock
 from projector import codex_notice as notice
 
 
-@unittest.skipUnless(hasattr(socket, "AF_UNIX"), "local Codex notices need Unix sockets")
+@unittest.skipUnless(hasattr(socket, "AF_UNIX") and hasattr(os, "getuid"),
+                     "local Codex notices need Unix sockets and user ownership")
 class NoticeTests(unittest.TestCase):
     @contextlib.contextmanager
     def server(self, respond, *, fragments=False):
