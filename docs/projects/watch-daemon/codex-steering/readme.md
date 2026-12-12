@@ -1,125 +1,95 @@
 ---
-status: draft
+status: completed
 priority: now
 ---
 
-# Deliver inbox replies to active Codex turns
+# Notify active Codex turns about queued messages
 
-Let a user's inbox answer reach a working Codex session without waiting for that session to end its turn.
+Keep full messages in Codex's durable queue and tell an active turn when it needs to finish to receive them.
 
 ## 1. Problem
 
-Projector records answers and discussions in the inbox, then its watch daemon sends them through `codex queue --resume`. This wakes idle sessions and preserves delivery across restarts. While a session is working, however, the queued prompt waits for another turn. A session that asks a question and waits for its answer can therefore wait on a message it cannot receive until it stops waiting.
-
-The failure occurs after a successful submission: `codex_watch.Dispatcher._send` records `queued` when the CLI exits zero. That proves acceptance into the queue, not arrival in the active turn. The adapter also lets one pending batch hold back all later batches, so a queued watch event can delay an inbox answer.
+A successful `codex queue --resume` submission proves queue acceptance, not delivery into an active turn. An agent that keeps working or waits for an inbox answer can leave that answer queued indefinitely. The oldest pending batch also holds later events behind it.
 
 ## 2. Solution
 
-Send user inbox lines to a working session through Codex's `turn/steer` API. Keep queue/resume for idle sessions and ordinary watch events. Reuse the inbox's claims, batch IDs, eligibility checks, and receipts, and separate inbox delivery from the background-event queue. Connect to the app server that owns the existing session; starting another app server is not a substitute for reaching the active turn.
+Keep queue/resume as the only transport for full watch events, inbox updates, and agent messages. After a batch is queued, send an advisory `turn/steer` notice to its active destination. The notice counts the waiting pull request updates, inbox updates, and agent messages. It asks the agent to leave its work safe and end its turn so the queued messages can arrive.
 
-This plan is `draft` because the local connection and active-turn acknowledgment still need the verification in § 6. Those are engineering gates, not choices left to the user.
+The notice contains no message body or batch acknowledgment marker. It grants no authority to peer messages and cannot consume a batch or settle an inbox claim. The normal queued prompt and its existing acknowledgment remain authoritative.
 
 ### 2.1 Scope and authority
 
-- **User inbox lines** use steering when the destination has an active turn. This includes answers, discussions, request starts and outcomes, dismissals, and notices that the user restored or did not understand. Classify them by the existing `inbox` event key, not by parsing their display text.
-- **Watch events and agent messages** keep the queued path. Preserve their existing authority and message prefixes. A peer message does not become user input with additional authority because a steering transport exists.
-- **Claude Code** keeps its current panel delivery. The console and a future phone client still record through the inbox and select no transport themselves.
-- **Existing local Codex sessions** are the first supported target. This work does not launch agents, switch the selected server, change hook trust, or add an MCP dependency. Remote-server discovery is deferred; a daemon on the session's own machine can use its local connection.
+All three message categories can need an active agent's attention, so all contribute to the notice. Claude Code keeps its existing delivery. The adapter supports the running local Codex daemon and leaves queue/resume working when advisory steering is unavailable. It starts no replacement server, resumes no thread through RPC, and changes no hook trust.
 
 ### 2.2 Delivery flow
 
-1. `offer` claims the user's owed line as it does today. Keep the stable item key and claim token, and renew the claim until the adapter can settle it.
-2. Prepare separate `inbox` and `events` batches, preserving order within each lane. An accepted background batch does not prevent preparing or sending an inbox batch. Keep one live submission per session, and release its submission lock after the transport call returns.
-3. Resolve and initialize a connection to the registered session's owning app server. Use the registered native Codex executable and the supported `app-server proxy` transport. Verify the session is loaded on that server. Do not resume it in another server to make an active turn appear there.
-4. Read the active turn ID from the owning server. If a turn is active, persist the batch's steering destination before sending `turn/steer` with `threadId`, `expectedTurnId`, and the unchanged batch message as user text. Steer no other session or turn.
-5. If the server explicitly rejects the expected turn because it ended or changed, read the current state once more. Steer a replacement active turn, or queue/resume the existing session if it is idle. Limit this race recovery to one attempt per dispatch; defer a second race to the next daemon pass.
-6. Treat an accepted steering response as `steered`, distinct from a queued follow-up and from a consumed batch. Retain the batch and its claims until the existing exact-message hook acknowledgment or transcript confirmation proves that the destination accepted that batch into its conversation. The acknowledgment gate in § 6 must establish which native observation is reliable for steering.
-7. Reuse `consume` and `settle` to write the receipt and mark the matching inbox line delivered. A revised or restored item with a new token settles nothing from the old batch. Two discussions remain ordered and independently deliverable.
-8. When no turn is active, use the existing queue/resume path with the same batch ID. Once a transport might have accepted the message, do not send that batch through the other transport without proof that the first rejected it.
+1. Claim and queue a batch through the existing dispatcher.
+2. On a later daemon pass, while that batch remains `queued`, count its eligible items and eligible items waiting behind it. Hash their stable keys as the notice signature.
+3. Reserve that signature under the session lock. Schedule the notice in the same four-worker pool used for queue submissions, outside the daemon pass and session lock.
+4. Ask the registered native executable for `app-server daemon version`. Connect to its absolute, user-owned local control socket using Codex's documented WebSocket transport. Initialize the connection, read the exact destination thread, and read its newest turn without loading history items.
+5. Steer only a matching active turn, using `expectedTurnId`. If the server rejects the request, read once more and retry only when a different turn is active. An idle or unloaded thread gets no notice and no new model turn.
+6. Record the advisory result separately. Keep the full batch `queued` and retain its claims until its normal exact-message acknowledgment or transcript confirmation arrives.
 
 ### 2.3 Connection and failure behavior
 
-Steering needs access to the process that owns the turn, not just the session's persisted transcript. Extend registration with a verified local server locator only after the connection gate establishes how the trusted host supplies it. Validate its source and thread ownership; do not accept a locator from a repository file or a peer event. Pin a batch to the verified server and thread while it is pending.
+A missing socket, unsupported API, or failed connection leaves the queue intact and reports `unavailable`. Retry an unavailable, idle, or rejected notice after a minute while eligible work remains. An accepted notice is not repeated for the same work. New waiting keys can produce another notice, at most once in ten seconds.
 
-| Condition | Behavior |
-| --- | --- |
-| Confirmed active turn and supported steering API | Steer the inbox batch |
-| Confirmed idle session | Queue/resume as today |
-| Explicit stale-turn rejection | Re-read once, then select active or idle delivery |
-| Proxy unavailable, unsupported API, or ownership unverified | Keep the answer recorded and show that immediate inbox delivery is unavailable. Legacy queue delivery remains available, but report it as queued, with no claim of immediate delivery |
-| Timeout or disconnect after a steering request may have been written | Keep the batch `uncertain`, renew its claims, and seek the exact acknowledgment or transcript marker. Do not automatically fall back to queue or replay it |
-| Daemon restart after acceptance but before settlement | Recover the same pending batch and settle only with matching proof |
-| User explicitly requests a retry of an uncertain batch | Preserve the existing warning that a retry can duplicate an accepted message |
+A disconnect after the steer might have been written is `uncertain`, and that signature is not automatically replayed. A daemon restart with a reserved notice treats it as uncertain too. These rules concern only the advisory: queue retry, receipt recovery, inbox settlement, and explicit retry retain their existing behavior.
 
-An unavailable steering path must not look like a lost answer. `project watch status` and the console's existing delivery state must distinguish a queued follow-up, an accepted steer awaiting confirmation, and an uncertain submission. Diagnostics contain bounded causes, not prompts, credentials, or response bodies.
+All native process and socket work has a five-second overall deadline. Socket discovery uses at most two seconds. No notice work or RPC runs for a session without an accepted queued batch.
 
 ### 2.4 State and components
 
-Extend the current pending-batch format compatibly. Older records retain the queued-delivery interpretation.
+`codex-notice.json` records the signature, reservation time, counts, result state, and destination turn ID when known. It contains no message bodies. Pending batches and receipts keep their existing format. `project watch status` shows the notice result separately from queue delivery, and its JSON reports the notice record.
 
-| Field | Meaning |
-| --- | --- |
-| `lane` | `inbox` or `events`; absent on legacy mixed batches |
-| `transport` | `steer` or `queue`, selected before submission |
-| `server` | Verified server identity or locator used for this batch; never secret material |
-| `turn_id` | The turn supplied as `expectedTurnId`, or absent for queue delivery |
-| `state` | Existing states plus `steered`, meaning accepted into an active turn but not yet confirmed consumed |
-
-| Component | Change |
-| --- | --- |
-| `src/projector/codex_watch.py` | Add a bounded app-server client, verify capability and destination, select the transport, split batch lanes, recover steering attempts, and report delivery state |
-| `src/projector/watch.py` | Schedule inbox delivery before background delivery within the existing worker bound, and expose the new state without blocking the daemon pass |
-| `src/projector/inbox.py` | Reuse claims, owed lines, and settlement; change them only if the verified native acknowledgment requires it |
-| `tests/test_codex_watch.py` | Add transport, ordering, race, restart, and failure tests using a fake app-server boundary |
-| `tests/codex_smoke.py` | Add an opt-in disposable-session test that receives an answer during an active turn, while retaining idle-unload coverage |
-| `docs/cli.md` and relevant skills | Explain immediate versus queued delivery and recovery. Tell an agent to check recorded inbox replies before waiting when steering is unavailable |
-
-Before enabling the new path, classify legacy pending batches. Do not split, resend, or move an already accepted or uncertain mixed batch: that could deliver the same answer twice. Let its existing acknowledgment finish it and expose the temporary legacy queue state. Prepared batches that were definitely never submitted can move to separate lanes under the session lock, preserving their item keys.
+- `src/projector/codex_notice.py` implements the bounded local WebSocket client and advisory steer.
+- `src/projector/codex_watch.py` schedules and deduplicates notices within the existing worker bound.
+- `src/projector/cli.py` shows advisory status.
+- `tests/test_codex_notice.py` exercises the native protocol boundary with temporary sockets.
+- `tests/test_codex_watch.py` verifies queue and receipt invariants.
+- `tests/codex_notice_smoke.py` provides the opt-in disposable-thread test.
 
 ## 3. Why this design
 
-The inbox already records the user's intent and owns delivery claims. Keeping that store as the single source lets console, terminal, and phone actions share the fix. Replacing it with direct console RPC calls would leave other producers broken and create another delivery owner.
+Queue/resume already owns durable delivery, restart recovery, and idle wakeups. Keeping that path avoids a second acknowledgment mechanism and makes uncertainty in a best-effort notice independent of message delivery. Steering only counts avoids treating a peer's preview as a user instruction or a batch acknowledgment.
 
-The native API can append input to an active turn without interrupting its tools. Interrupt-and-resume would cancel work merely to deliver an answer. Starting another server could create a second owner or observe an idle copy of the same history. A `--steer` flag on `codex queue` is not present in the inspected CLI.
-
-Separate lanes remove the existing background-batch blockage while preserving inbox ordering. Keep one claim and receipt mechanism across both transports. A network or process failure can leave acceptance uncertain, so this plan does not promise exactly-once delivery without acknowledgment evidence.
+An active turn still controls when it finishes. The notice asks it to make its work safe and finish; the dispatcher does not interrupt tools or cancel the turn.
 
 ## 4. Acceptance criteria
 
 | Do | Expect | Bug caught |
 | --- | --- | --- |
-| Start a turn that posts a question and waits; answer through the console | The same active turn receives the answer and continues before it ends | The original queued-answer deadlock |
-| Leave a watch-event batch queued, then answer an inbox item | The answer reaches the active turn while the older background batch remains queued | One pending batch blocking every transport |
-| Answer for an idle or unloaded session | One queue/resume submission wakes the same session and its normal receipt settles the answer | Steering-only delivery breaking idle wakeups |
-| End or replace the turn between observation and submission | One bounded re-read chooses the correct destination; no answer reaches an unrelated turn | A stale-turn race misrouting or duplicating input |
-| Disconnect after request write but before its response | State is uncertain; no queue fallback or automatic second send occurs | A successful but unacknowledged steer being replayed |
-| Crash after steering acceptance, then restart and observe its marker | The original batch settles once, with no resubmission | Lost receipts causing duplicate answers |
-| Revise an item after its old batch was prepared | The old token settles nothing; the new line remains owed | Stale choices or discussions being treated as delivered |
-| Discuss the same item twice during active work | Both messages arrive in order, and the item stays open | Discussions being reordered, collapsed, or mistaken for answers |
-| Connect a proxy that does not own the session, or remove its capability | No steer is sent; the answer remains recorded and the lack of immediate delivery is visible | A second-server or silent-fallback failure |
-| Upgrade with an accepted legacy mixed batch | Its existing delivery is preserved, with no migration replay | Upgrade-induced duplication |
-
-See each new regression fail against the queued-only adapter or the specific failure injected at the transport boundary. The opt-in real-session smoke test must prove active-turn delivery and acknowledgment; fake RPC responses alone cannot establish either.
+| Queue work for an active thread | One advisory reaches the same active turn, and full input follows in the next turn | Accepted input sitting unnoticed behind active work |
+| Keep the same work pending across daemon passes | No repeated accepted notice and no second queue submission | A notice storm or duplicate full messages |
+| Queue another update behind the first batch | Counts change after the cooldown, without replaying the first batch | An older batch hiding later waiting work |
+| Fail the queue submission | No advisory claims messages are queued | A misleading notice about input never accepted |
+| Target an idle or unloaded thread | No steer, resume RPC, or new turn | Advisory polling creating work in an idle session |
+| Reject the expected turn | One bounded re-read, with no repeat to the same turn | A stale-turn loop |
+| Disconnect after the steer write | Uncertain advisory, unchanged queued batch, no automatic replay | A duplicate notice or incorrectly consumed inbox answer |
+| Consume the full queued message | Its existing receipt and inbox settlement work normally | A notice standing in for actual delivery |
 
 ## 5. Cost
 
-The daemon currently limits delivery to four worker jobs. Keep that global bound and move all connection and RPC waits outside the session lock and daemon pass. Use a short-lived connection per submission initially, with an overall deadline of five seconds and at most one state re-read. Do not poll the active turn when no inbox line is owed.
+The four-worker bound includes notices. The daemon performs no new native calls without queued work. Repeated failed or idle probes are limited to once a minute per unchanged signature, and changed work can notify at most once in ten seconds. Status and diagnostics contain no prompts or response bodies.
 
-Measure ten live sessions with no owed inbox lines: the new path must create no RPC calls or processes. Under queued background traffic, measure an answer's latency to accepted steering, excluding model sampling and tool completion: target three seconds on a local host, and report missed targets with their cause.
+## 6. Verification gates
 
-## 6. Verification gates and open questions
+Verify local connection and exact active-turn routing against the running native daemon. Test WebSocket framing, fragmented responses, ping/pong, wrong-thread responses, idle state, rejection, and a lost response against disposable fixtures. Run the opt-in native smoke test to prove that a notice occupies the original turn and the full queued message occupies a subsequent turn. It archives its disposable thread and changes no installed hook configuration or trust.
 
-These gates belong to the implementer. Resolve them in this plan before changing its status to `ready`.
-
-1. **Reach the owning server.** Demonstrate a read-only connection from the adapter to an active disposable thread in the actual CLI and app hosts. Establish the locator's trusted source and verify active turn IDs. A local `app-server proxy` probe during planning did not complete initialization within eight seconds; the installed command's existence is not proof of connectivity. If a host offers no supported connection, leave that host explicitly unsupported for immediate steering and record the user-visible limitation.
-2. **Prove native acknowledgment.** Establish whether a steered batch invokes `UserPromptSubmit`, is persisted to the rollout before an active turn can end, or exposes another reliable consumption event. Document the observation that closes the acceptance-versus-consumption gap. Do not settle an item solely because a mock returns `turnId`.
-3. **Record real errors and capability behavior.** Capture actual stale-turn, no-active-turn, unsupported-method, and disconnected-server responses in disposable fixtures. Base definite-rejection recovery on those responses, not message substring guesses. Cache capability by the existing executable signature and invalidate it on upgrade.
-
-No product decision is pending on the user. Remote server discovery, steering background watch events, and changing peer-message delivery are deliberately deferred.
+The adapter intentionally supports only the local daemon selected by the registered native executable. A custom or remote server remains unsupported for advisory notices; queued delivery remains the fallback, reported separately.
 
 ## 7. Background
 
-- Codex CLI `0.172.0` exposes `app-server proxy` and generates a `TurnSteerParams` schema requiring `threadId`, `expectedTurnId`, and `input`. `TurnSteerResponse` returns `turnId`. Its `queue --help` exposes queue/resume without a steering flag.
-- The [Codex App Server guide](https://developers.openai.com/codex/app-server/#steer-an-active-turn) documents active-turn steering and rejection when no active turn exists. [Queue and Steer guidance](https://developers.openai.com/blog/mastering-codex-remote-for-engineering#2-learn-the-difference-between-queue-and-steer) distinguishes a later follow-up from input to ongoing work.
-- `Dispatcher._send`, `prepare`, and `acknowledge` in `src/projector/codex_watch.py` establish the current queue-only submission, single pending-batch gate, and exact-message receipt. `offer`, `renew`, `eligible`, and `settle` carry the existing inbox claim and authority rules.
-- A local observation during planning found an inbox discussion recorded and claimed, with its batch accepted as `queued` and no submission error, while its destination turn kept working. Reading the recorded inbox reply directly recovered the user's feedback; it did not prove transport consumption.
+The [Codex App Server guide](https://learn.chatgpt.com/docs/app-server) documents WebSocket connections over the Unix control socket, read-only thread and turn lookup, and `turn/steer` with `expectedTurnId`. The installed CLI's generated schemas define the version-specific request fields. Queue/resume continues to carry the existing batch message and acknowledgment marker.
+
+## 8. Outcome
+
+This change delivers queued messages with advisory steering, replacing the draft's direct delivery of inbox bodies through steer. It preserves one durable queue and one acknowledgment path. No separate inbox lane or `steered` batch state is needed.
+
+Implementation is complete in this pull request and ships when it merges.
+
+The native smoke test passed on Codex 0.177.3: the existing active turn received the notice, finished, and the next turn received the full queued input. The test archived its disposable thread. The native daemon uses a user-owned symlink as its socket locator; discovery verifies ownership of both that locator and its resolved socket.
+
+The focused Codex/daemon tests verify queue and receipt preservation, deduplication, new work behind a pending batch, restart uncertainty, idle and wrong-thread behavior, turn replacement, fragmented WebSocket responses, ping/pong, and a lost steer response. Ten registered idle fixtures, scanned ten times, create no notice job or native process. Plugin validation, hook tests, and hook typechecking pass; the full Python gate remains in the required `check` CI job.
+
+Remote and custom app-server discovery remain outside this implementation. Those sessions retain queue delivery without a guaranteed advisory notice. The agent decides when it is safe to finish; no tool cancellation or forced interruption is added.

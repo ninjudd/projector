@@ -3854,6 +3854,23 @@ reminders even when their text differs. An acknowledgment marks a batch
 consumed. An idle session starts no model turn until an event arrives.
 The registration expires after 24 hours without host activity.
 
+When a batch waits in an active session's queue, Projector sends a short
+steer notice with counts of the waiting pull request updates, inbox updates,
+and agent messages. The notice asks the agent to leave its work safe and
+end its turn to receive the full queued messages. It contains no message
+bodies, consumes no batch, and settles no inbox item. Accepted or uncertain
+notices are not repeated for the same waiting work. Changed work can produce
+another notice after ten seconds.
+
+Advisory notices require access to the existing local Codex daemon's
+user-owned Unix control socket. No replacement server or model turn starts
+for a notice. Idle sessions, unavailable servers, and unsupported APIs keep
+the queued path; unchanged idle, unavailable, or rejected notices retry after
+a minute.
+`watch status` shows `queue notice` separately from delivery state, and its
+JSON includes a `notice` record. A missing notice does not mean the queued
+message was lost.
+
 The same batches carry the session's inbox lines, such as `ANSWER 3.a …`.
 The daemon claims each line before it queues it and renews the claim until
 Codex takes the batch, so no other deliverer sends the line too, and it

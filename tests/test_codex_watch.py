@@ -44,6 +44,9 @@ else:
         self.patch = mock.patch("shutil.which", return_value=str(self.executable))
         self.patch.start()
         self.addCleanup(self.patch.stop)
+        notice = mock.patch.object(codex, "send_notice", return_value={"state": "idle"})
+        notice.start()
+        self.addCleanup(notice.stop)
         # A pull request a hook subscribes to registers the session, which asks `gh` for the login.
         gh = mock.patch.object(watch, "run_gh", return_value=watch.GhResult(1, "", "gh is not signed in"))
         gh.start()
@@ -508,6 +511,101 @@ else:
         self.assertEqual([str(second)], [item["line"] for item in self.prepare()["items"]])
 
 
+    def test_queued_work_gets_one_advisory_notice_without_consuming_or_requeueing_it(self):
+        self.enqueue()
+        with mock.patch.object(codex, "send_notice", return_value={"state": "accepted"}) as notify:
+            self.tick()
+            self.tick()
+            self.tick()
+        notify.assert_called_once()
+        self.assertEqual(1, len(self.calls()))
+        batch = codex.pending(self.folder)[0][1]
+        self.assertEqual("queued", batch["state"])
+        self.assertFalse((self.folder / "codex-receipts" / f"{batch['batch_id']}.json").exists())
+        text = notify.call_args.args[1]
+        self.assertIn("pull request update", text)
+        self.assertIn("end your turn", text)
+        self.assertNotIn("src/x.py", text)
+        self.assertNotIn("PROJECTOR WATCH " + batch["batch_id"], text)
+        self.hook("UserPromptSubmit", prompt=codex.message("session-A", batch))
+        self.assertEqual([], codex.pending(self.folder))
+
+    def test_new_work_behind_a_queued_batch_changes_the_notice_but_does_not_replay_the_batch(self):
+        self.enqueue()
+        with mock.patch.object(codex, "send_notice", return_value={"state": "accepted"}) as notify:
+            self.tick()
+            self.tick()
+            self.enqueue(self.event("FINDING Acme/App#14 new reply — run fix-pr", "b"))
+            self.now += 11
+            self.tick()
+        self.assertEqual(2, notify.call_count)
+        self.assertIn("2 pull request updates", notify.call_args.args[1])
+        self.assertEqual(1, len(self.calls()))
+        self.assertEqual(1, len(codex.queued(self.folder)))
+
+    def test_uncertain_advisory_is_not_repeated_and_does_not_change_queue_delivery(self):
+        self.enqueue()
+        with mock.patch.object(codex, "send_notice", return_value={"state": "uncertain"}) as notify:
+            self.tick()
+            self.tick()
+            self.now += 61
+            self.tick()
+        notify.assert_called_once()
+        self.assertEqual("queued", codex.pending(self.folder)[0][1]["state"])
+        self.assertEqual("uncertain", codex.report(self.folder, self.now)["notice"]["state"])
+        self.assertEqual(1, len(self.calls()))
+
+    def test_failed_queue_submission_does_not_send_an_advisory(self):
+        (self.root / "fail").touch()
+        self.enqueue()
+        with mock.patch.object(codex, "send_notice") as notify:
+            self.tick()
+            self.tick()
+        notify.assert_not_called()
+
+    def test_skipped_notice_retries_after_the_session_becomes_active_again(self):
+        self.enqueue()
+        self.tick()
+        with locked(self.folder):
+            notice = self.dispatcher.prepare_notice(self.folder)
+            write_json(self.folder / "codex.json", {**codex.registration(self.folder), "expires_at": self.now})
+        with mock.patch.object(codex, "send_notice", return_value={"state": "accepted"}) as notify:
+            self.dispatcher.notify(self.folder, notice)
+            notify.assert_not_called()
+            self.now += 61
+            codex.register(self.folder, "session-A", str(self.root), self.now)
+            self.tick()
+        notify.assert_called_once()
+        self.assertEqual("queued", codex.pending(self.folder)[0][1]["state"])
+        self.assertEqual(1, len(self.calls()))
+
+    def test_ten_idle_registrations_start_no_native_process_or_notice(self):
+        folders = []
+        for number in range(10):
+            folder = watch.session_folder(self.root, f"idle-{number}")
+            folder.mkdir()
+            write_json(folder / "codex.json", {**codex.registration(self.folder), "thread_id": folder.name})
+            folders.append(folder)
+        with mock.patch.object(codex, "send_notice") as notify:
+            for _ in range(10):
+                self.dispatcher.tick(folders)
+        notify.assert_not_called()
+        self.assertEqual({}, self.dispatcher.jobs)
+        self.assertEqual([], self.calls())
+
+    def test_restart_with_a_reserved_notice_does_not_replay_a_possibly_accepted_steer(self):
+        self.enqueue()
+        self.tick()
+        with locked(self.folder):
+            self.dispatcher.prepare_notice(self.folder)
+        self.now += 61
+        with mock.patch.object(codex, "send_notice") as notify:
+            self.tick()
+        notify.assert_not_called()
+        self.assertEqual("uncertain", codex.report(self.folder, self.now)["notice"]["state"])
+        self.assertEqual(1, len(self.calls()))
+
+
 from tests.test_watch import WatchCase, SHA_A, SHA_B, MODEL, thread
 
 
@@ -515,6 +613,9 @@ class InboxDeliveryTests(unittest.TestCase):
     """The adapter delivers a Codex session's inbox lines, the way the panel delivers a Claude Code session's."""
 
     def setUp(self):
+        notice = mock.patch.object(codex, "send_notice", return_value={"state": "idle"})
+        notice.start()
+        self.addCleanup(notice.stop)
         self.temp = tempfile.TemporaryDirectory(prefix="codex inbox ")
         self.addCleanup(self.temp.cleanup)
         state = Path(self.temp.name).resolve()
