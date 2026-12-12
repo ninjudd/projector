@@ -3865,7 +3865,8 @@ another notice after ten seconds.
 Advisory notices require access to the existing local Codex daemon's
 user-owned Unix control socket. No replacement server or model turn starts
 for a notice. Idle sessions, unavailable servers, and unsupported APIs keep
-the queued path; unchanged idle or unavailable notices retry after a minute.
+the queued path; unchanged idle, unavailable, or rejected notices retry after
+a minute.
 `watch status` shows `queue notice` separately from delivery state, and its
 JSON includes a `notice` record. A missing notice does not mean the queued
 message was lost.
