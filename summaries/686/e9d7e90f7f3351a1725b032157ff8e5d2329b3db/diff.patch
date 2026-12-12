@@ -1,0 +1,889 @@
+diff --git a/docs/cli.md b/docs/cli.md
+index 53988961..f77deaa5 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -3854,6 +3854,22 @@ reminders even when their text differs. An acknowledgment marks a batch
+ consumed. An idle session starts no model turn until an event arrives.
+ The registration expires after 24 hours without host activity.
+ 
++When a batch waits in an active session's queue, Projector sends a short
++steer notice with counts of the waiting pull request updates, inbox updates,
++and agent messages. The notice asks the agent to leave its work safe and
++end its turn to receive the full queued messages. It contains no message
++bodies, consumes no batch, and settles no inbox item. Accepted or uncertain
++notices are not repeated for the same waiting work. Changed work can produce
++another notice after ten seconds.
++
++Advisory notices require access to the existing local Codex daemon's
++user-owned Unix control socket. No replacement server or model turn starts
++for a notice. Idle sessions, unavailable servers, and unsupported APIs keep
++the queued path; unchanged idle or unavailable notices retry after a minute.
++`watch status` shows `queue notice` separately from delivery state, and its
++JSON includes a `notice` record. A missing notice does not mean the queued
++message was lost.
++
+ The same batches carry the session's inbox lines, such as `ANSWER 3.a …`.
+ The daemon claims each line before it queues it and renews the claim until
+ Codex takes the batch, so no other deliverer sends the line too, and it
+diff --git a/docs/projects/watch-daemon/codex-steering/readme.md b/docs/projects/watch-daemon/codex-steering/readme.md
+index e8a3426c..ee4a19bb 100644
+--- a/docs/projects/watch-daemon/codex-steering/readme.md
++++ b/docs/projects/watch-daemon/codex-steering/readme.md
+@@ -1,125 +1,95 @@
+ ---
+-status: draft
++status: completed
+ priority: now
+ ---
+ 
+-# Deliver inbox replies to active Codex turns
++# Notify active Codex turns about queued messages
+ 
+-Let a user's inbox answer reach a working Codex session without waiting for that session to end its turn.
++Keep full messages in Codex's durable queue and tell an active turn when it needs to finish to receive them.
+ 
+ ## 1. Problem
+ 
+-Projector records answers and discussions in the inbox, then its watch daemon sends them through `codex queue --resume`. This wakes idle sessions and preserves delivery across restarts. While a session is working, however, the queued prompt waits for another turn. A session that asks a question and waits for its answer can therefore wait on a message it cannot receive until it stops waiting.
+-
+-The failure occurs after a successful submission: `codex_watch.Dispatcher._send` records `queued` when the CLI exits zero. That proves acceptance into the queue, not arrival in the active turn. The adapter also lets one pending batch hold back all later batches, so a queued watch event can delay an inbox answer.
++A successful `codex queue --resume` submission proves queue acceptance, not delivery into an active turn. An agent that keeps working or waits for an inbox answer can leave that answer queued indefinitely. The oldest pending batch also holds later events behind it.
+ 
+ ## 2. Solution
+ 
+-Send user inbox lines to a working session through Codex's `turn/steer` API. Keep queue/resume for idle sessions and ordinary watch events. Reuse the inbox's claims, batch IDs, eligibility checks, and receipts, and separate inbox delivery from the background-event queue. Connect to the app server that owns the existing session; starting another app server is not a substitute for reaching the active turn.
++Keep queue/resume as the only transport for full watch events, inbox updates, and agent messages. After a batch is queued, send an advisory `turn/steer` notice to its active destination. The notice counts the waiting pull request updates, inbox updates, and agent messages. It asks the agent to leave its work safe and end its turn so the queued messages can arrive.
+ 
+-This plan is `draft` because the local connection and active-turn acknowledgment still need the verification in § 6. Those are engineering gates, not choices left to the user.
++The notice contains no message body or batch acknowledgment marker. It grants no authority to peer messages and cannot consume a batch or settle an inbox claim. The normal queued prompt and its existing acknowledgment remain authoritative.
+ 
+ ### 2.1 Scope and authority
+ 
+-- **User inbox lines** use steering when the destination has an active turn. This includes answers, discussions, request starts and outcomes, dismissals, and notices that the user restored or did not understand. Classify them by the existing `inbox` event key, not by parsing their display text.
+-- **Watch events and agent messages** keep the queued path. Preserve their existing authority and message prefixes. A peer message does not become user input with additional authority because a steering transport exists.
+-- **Claude Code** keeps its current panel delivery. The console and a future phone client still record through the inbox and select no transport themselves.
+-- **Existing local Codex sessions** are the first supported target. This work does not launch agents, switch the selected server, change hook trust, or add an MCP dependency. Remote-server discovery is deferred; a daemon on the session's own machine can use its local connection.
++All three message categories can need an active agent's attention, so all contribute to the notice. Claude Code keeps its existing delivery. The adapter supports the running local Codex daemon and leaves queue/resume working when advisory steering is unavailable. It starts no replacement server, resumes no thread through RPC, and changes no hook trust.
+ 
+ ### 2.2 Delivery flow
+ 
+-1. `offer` claims the user's owed line as it does today. Keep the stable item key and claim token, and renew the claim until the adapter can settle it.
+-2. Prepare separate `inbox` and `events` batches, preserving order within each lane. An accepted background batch does not prevent preparing or sending an inbox batch. Keep one live submission per session, and release its submission lock after the transport call returns.
+-3. Resolve and initialize a connection to the registered session's owning app server. Use the registered native Codex executable and the supported `app-server proxy` transport. Verify the session is loaded on that server. Do not resume it in another server to make an active turn appear there.
+-4. Read the active turn ID from the owning server. If a turn is active, persist the batch's steering destination before sending `turn/steer` with `threadId`, `expectedTurnId`, and the unchanged batch message as user text. Steer no other session or turn.
+-5. If the server explicitly rejects the expected turn because it ended or changed, read the current state once more. Steer a replacement active turn, or queue/resume the existing session if it is idle. Limit this race recovery to one attempt per dispatch; defer a second race to the next daemon pass.
+-6. Treat an accepted steering response as `steered`, distinct from a queued follow-up and from a consumed batch. Retain the batch and its claims until the existing exact-message hook acknowledgment or transcript confirmation proves that the destination accepted that batch into its conversation. The acknowledgment gate in § 6 must establish which native observation is reliable for steering.
+-7. Reuse `consume` and `settle` to write the receipt and mark the matching inbox line delivered. A revised or restored item with a new token settles nothing from the old batch. Two discussions remain ordered and independently deliverable.
+-8. When no turn is active, use the existing queue/resume path with the same batch ID. Once a transport might have accepted the message, do not send that batch through the other transport without proof that the first rejected it.
++1. Claim and queue a batch through the existing dispatcher.
++2. On a later daemon pass, while that batch remains `queued`, count its eligible items and eligible items waiting behind it. Hash their stable keys as the notice signature.
++3. Reserve that signature under the session lock. Schedule the notice in the same four-worker pool used for queue submissions, outside the daemon pass and session lock.
++4. Ask the registered native executable for `app-server daemon version`. Connect to its absolute, user-owned local control socket using Codex's documented WebSocket transport. Initialize the connection, read the exact destination thread, and read its newest turn without loading history items.
++5. Steer only a matching active turn, using `expectedTurnId`. If the server rejects the request, read once more and retry only when a different turn is active. An idle or unloaded thread gets no notice and no new model turn.
++6. Record the advisory result separately. Keep the full batch `queued` and retain its claims until its normal exact-message acknowledgment or transcript confirmation arrives.
+ 
+ ### 2.3 Connection and failure behavior
+ 
+-Steering needs access to the process that owns the turn, not just the session's persisted transcript. Extend registration with a verified local server locator only after the connection gate establishes how the trusted host supplies it. Validate its source and thread ownership; do not accept a locator from a repository file or a peer event. Pin a batch to the verified server and thread while it is pending.
++A missing socket, unsupported API, or failed connection leaves the queue intact and reports `unavailable`. Retry an unavailable, idle, or rejected notice after a minute while eligible work remains. An accepted notice is not repeated for the same work. New waiting keys can produce another notice, at most once in ten seconds.
+ 
+-| Condition | Behavior |
+-| --- | --- |
+-| Confirmed active turn and supported steering API | Steer the inbox batch |
+-| Confirmed idle session | Queue/resume as today |
+-| Explicit stale-turn rejection | Re-read once, then select active or idle delivery |
+-| Proxy unavailable, unsupported API, or ownership unverified | Keep the answer recorded and show that immediate inbox delivery is unavailable. Legacy queue delivery remains available, but report it as queued, with no claim of immediate delivery |
+-| Timeout or disconnect after a steering request may have been written | Keep the batch `uncertain`, renew its claims, and seek the exact acknowledgment or transcript marker. Do not automatically fall back to queue or replay it |
+-| Daemon restart after acceptance but before settlement | Recover the same pending batch and settle only with matching proof |
+-| User explicitly requests a retry of an uncertain batch | Preserve the existing warning that a retry can duplicate an accepted message |
++A disconnect after the steer might have been written is `uncertain`, and that signature is not automatically replayed. A daemon restart with a reserved notice treats it as uncertain too. These rules concern only the advisory: queue retry, receipt recovery, inbox settlement, and explicit retry retain their existing behavior.
+ 
+-An unavailable steering path must not look like a lost answer. `project watch status` and the console's existing delivery state must distinguish a queued follow-up, an accepted steer awaiting confirmation, and an uncertain submission. Diagnostics contain bounded causes, not prompts, credentials, or response bodies.
++All native process and socket work has a five-second overall deadline. Socket discovery uses at most two seconds. No notice work or RPC runs for a session without an accepted queued batch.
+ 
+ ### 2.4 State and components
+ 
+-Extend the current pending-batch format compatibly. Older records retain the queued-delivery interpretation.
+-
+-| Field | Meaning |
+-| --- | --- |
+-| `lane` | `inbox` or `events`; absent on legacy mixed batches |
+-| `transport` | `steer` or `queue`, selected before submission |
+-| `server` | Verified server identity or locator used for this batch; never secret material |
+-| `turn_id` | The turn supplied as `expectedTurnId`, or absent for queue delivery |
+-| `state` | Existing states plus `steered`, meaning accepted into an active turn but not yet confirmed consumed |
+-
+-| Component | Change |
+-| --- | --- |
+-| `src/projector/codex_watch.py` | Add a bounded app-server client, verify capability and destination, select the transport, split batch lanes, recover steering attempts, and report delivery state |
+-| `src/projector/watch.py` | Schedule inbox delivery before background delivery within the existing worker bound, and expose the new state without blocking the daemon pass |
+-| `src/projector/inbox.py` | Reuse claims, owed lines, and settlement; change them only if the verified native acknowledgment requires it |
+-| `tests/test_codex_watch.py` | Add transport, ordering, race, restart, and failure tests using a fake app-server boundary |
+-| `tests/codex_smoke.py` | Add an opt-in disposable-session test that receives an answer during an active turn, while retaining idle-unload coverage |
+-| `docs/cli.md` and relevant skills | Explain immediate versus queued delivery and recovery. Tell an agent to check recorded inbox replies before waiting when steering is unavailable |
++`codex-notice.json` records the signature, reservation time, counts, result state, and destination turn ID when known. It contains no message bodies. Pending batches and receipts keep their existing format. `project watch status` shows the notice result separately from queue delivery, and its JSON reports the notice record.
+ 
+-Before enabling the new path, classify legacy pending batches. Do not split, resend, or move an already accepted or uncertain mixed batch: that could deliver the same answer twice. Let its existing acknowledgment finish it and expose the temporary legacy queue state. Prepared batches that were definitely never submitted can move to separate lanes under the session lock, preserving their item keys.
++- `src/projector/codex_notice.py` implements the bounded local WebSocket client and advisory steer.
++- `src/projector/codex_watch.py` schedules and deduplicates notices within the existing worker bound.
++- `src/projector/cli.py` shows advisory status.
++- `tests/test_codex_notice.py` exercises the native protocol boundary with temporary sockets.
++- `tests/test_codex_watch.py` verifies queue and receipt invariants.
++- `tests/codex_notice_smoke.py` provides the opt-in disposable-thread test.
+ 
+ ## 3. Why this design
+ 
+-The inbox already records the user's intent and owns delivery claims. Keeping that store as the single source lets console, terminal, and phone actions share the fix. Replacing it with direct console RPC calls would leave other producers broken and create another delivery owner.
++Queue/resume already owns durable delivery, restart recovery, and idle wakeups. Keeping that path avoids a second acknowledgment mechanism and makes uncertainty in a best-effort notice independent of message delivery. Steering only counts avoids treating a peer's preview as a user instruction or a batch acknowledgment.
+ 
+-The native API can append input to an active turn without interrupting its tools. Interrupt-and-resume would cancel work merely to deliver an answer. Starting another server could create a second owner or observe an idle copy of the same history. A `--steer` flag on `codex queue` is not present in the inspected CLI.
+-
+-Separate lanes remove the existing background-batch blockage while preserving inbox ordering. Keep one claim and receipt mechanism across both transports. A network or process failure can leave acceptance uncertain, so this plan does not promise exactly-once delivery without acknowledgment evidence.
++An active turn still controls when it finishes. The notice asks it to make its work safe and finish; the dispatcher does not interrupt tools or cancel the turn.
+ 
+ ## 4. Acceptance criteria
+ 
+ | Do | Expect | Bug caught |
+ | --- | --- | --- |
+-| Start a turn that posts a question and waits; answer through the console | The same active turn receives the answer and continues before it ends | The original queued-answer deadlock |
+-| Leave a watch-event batch queued, then answer an inbox item | The answer reaches the active turn while the older background batch remains queued | One pending batch blocking every transport |
+-| Answer for an idle or unloaded session | One queue/resume submission wakes the same session and its normal receipt settles the answer | Steering-only delivery breaking idle wakeups |
+-| End or replace the turn between observation and submission | One bounded re-read chooses the correct destination; no answer reaches an unrelated turn | A stale-turn race misrouting or duplicating input |
+-| Disconnect after request write but before its response | State is uncertain; no queue fallback or automatic second send occurs | A successful but unacknowledged steer being replayed |
+-| Crash after steering acceptance, then restart and observe its marker | The original batch settles once, with no resubmission | Lost receipts causing duplicate answers |
+-| Revise an item after its old batch was prepared | The old token settles nothing; the new line remains owed | Stale choices or discussions being treated as delivered |
+-| Discuss the same item twice during active work | Both messages arrive in order, and the item stays open | Discussions being reordered, collapsed, or mistaken for answers |
+-| Connect a proxy that does not own the session, or remove its capability | No steer is sent; the answer remains recorded and the lack of immediate delivery is visible | A second-server or silent-fallback failure |
+-| Upgrade with an accepted legacy mixed batch | Its existing delivery is preserved, with no migration replay | Upgrade-induced duplication |
+-
+-See each new regression fail against the queued-only adapter or the specific failure injected at the transport boundary. The opt-in real-session smoke test must prove active-turn delivery and acknowledgment; fake RPC responses alone cannot establish either.
++| Queue work for an active thread | One advisory reaches the same active turn, and full input follows in the next turn | Accepted input sitting unnoticed behind active work |
++| Keep the same work pending across daemon passes | No repeated accepted notice and no second queue submission | A notice storm or duplicate full messages |
++| Queue another update behind the first batch | Counts change after the cooldown, without replaying the first batch | An older batch hiding later waiting work |
++| Fail the queue submission | No advisory claims messages are queued | A misleading notice about input never accepted |
++| Target an idle or unloaded thread | No steer, resume RPC, or new turn | Advisory polling creating work in an idle session |
++| Reject the expected turn | One bounded re-read, with no repeat to the same turn | A stale-turn loop |
++| Disconnect after the steer write | Uncertain advisory, unchanged queued batch, no automatic replay | A duplicate notice or incorrectly consumed inbox answer |
++| Consume the full queued message | Its existing receipt and inbox settlement work normally | A notice standing in for actual delivery |
+ 
+ ## 5. Cost
+ 
+-The daemon currently limits delivery to four worker jobs. Keep that global bound and move all connection and RPC waits outside the session lock and daemon pass. Use a short-lived connection per submission initially, with an overall deadline of five seconds and at most one state re-read. Do not poll the active turn when no inbox line is owed.
++The four-worker bound includes notices. The daemon performs no new native calls without queued work. Repeated failed or idle probes are limited to once a minute per unchanged signature, and changed work can notify at most once in ten seconds. Status and diagnostics contain no prompts or response bodies.
++
++## 6. Verification gates
+ 
+-Measure ten live sessions with no owed inbox lines: the new path must create no RPC calls or processes. Under queued background traffic, measure an answer's latency to accepted steering, excluding model sampling and tool completion: target three seconds on a local host, and report missed targets with their cause.
++Verify local connection and exact active-turn routing against the running native daemon. Test WebSocket framing, fragmented responses, ping/pong, wrong-thread responses, idle state, rejection, and a lost response against disposable fixtures. Run the opt-in native smoke test to prove that a notice occupies the original turn and the full queued message occupies a subsequent turn. It archives its disposable thread and changes no installed hook configuration or trust.
+ 
+-## 6. Verification gates and open questions
++The adapter intentionally supports only the local daemon selected by the registered native executable. A custom or remote server remains unsupported for advisory notices; queued delivery remains the fallback, reported separately.
+ 
+-These gates belong to the implementer. Resolve them in this plan before changing its status to `ready`.
++## 7. Background
+ 
+-1. **Reach the owning server.** Demonstrate a read-only connection from the adapter to an active disposable thread in the actual CLI and app hosts. Establish the locator's trusted source and verify active turn IDs. A local `app-server proxy` probe during planning did not complete initialization within eight seconds; the installed command's existence is not proof of connectivity. If a host offers no supported connection, leave that host explicitly unsupported for immediate steering and record the user-visible limitation.
+-2. **Prove native acknowledgment.** Establish whether a steered batch invokes `UserPromptSubmit`, is persisted to the rollout before an active turn can end, or exposes another reliable consumption event. Document the observation that closes the acceptance-versus-consumption gap. Do not settle an item solely because a mock returns `turnId`.
+-3. **Record real errors and capability behavior.** Capture actual stale-turn, no-active-turn, unsupported-method, and disconnected-server responses in disposable fixtures. Base definite-rejection recovery on those responses, not message substring guesses. Cache capability by the existing executable signature and invalidate it on upgrade.
++The [Codex App Server guide](https://learn.chatgpt.com/docs/app-server) documents WebSocket connections over the Unix control socket, read-only thread and turn lookup, and `turn/steer` with `expectedTurnId`. The installed CLI's generated schemas define the version-specific request fields. Queue/resume continues to carry the existing batch message and acknowledgment marker.
+ 
+-No product decision is pending on the user. Remote server discovery, steering background watch events, and changing peer-message delivery are deliberately deferred.
++## 8. Outcome
+ 
+-## 7. Background
++This change delivers queued messages with advisory steering, replacing the draft's direct delivery of inbox bodies through steer. It preserves one durable queue and one acknowledgment path. No separate inbox lane or `steered` batch state is needed.
++
++Implementation is complete in this pull request and ships when it merges.
++
++The native smoke test passed on Codex 0.177.3: the existing active turn received the notice, finished, and the next turn received the full queued input. The test archived its disposable thread. The native daemon uses a user-owned symlink as its socket locator; discovery verifies ownership of both that locator and its resolved socket.
++
++The focused Codex/daemon tests verify queue and receipt preservation, deduplication, new work behind a pending batch, restart uncertainty, idle and wrong-thread behavior, turn replacement, fragmented WebSocket responses, ping/pong, and a lost steer response. Ten registered idle fixtures, scanned ten times, create no notice job or native process. Plugin validation, hook tests, and hook typechecking pass; the full Python gate remains in the required `check` CI job.
+ 
+-- Codex CLI `0.172.0` exposes `app-server proxy` and generates a `TurnSteerParams` schema requiring `threadId`, `expectedTurnId`, and `input`. `TurnSteerResponse` returns `turnId`. Its `queue --help` exposes queue/resume without a steering flag.
+-- The [Codex App Server guide](https://developers.openai.com/codex/app-server/#steer-an-active-turn) documents active-turn steering and rejection when no active turn exists. [Queue and Steer guidance](https://developers.openai.com/blog/mastering-codex-remote-for-engineering#2-learn-the-difference-between-queue-and-steer) distinguishes a later follow-up from input to ongoing work.
+-- `Dispatcher._send`, `prepare`, and `acknowledge` in `src/projector/codex_watch.py` establish the current queue-only submission, single pending-batch gate, and exact-message receipt. `offer`, `renew`, `eligible`, and `settle` carry the existing inbox claim and authority rules.
+-- A local observation during planning found an inbox discussion recorded and claimed, with its batch accepted as `queued` and no submission error, while its destination turn kept working. Reading the recorded inbox reply directly recovered the user's feedback; it did not prove transport consumption.
++Remote and custom app-server discovery remain outside this implementation. Those sessions retain queue delivery without a guaranteed advisory notice. The agent decides when it is safe to finish; no tool cancellation or forced interruption is added.
+diff --git a/src/projector/cli.py b/src/projector/cli.py
+index 93b1c1f2..a0bf82c7 100644
+--- a/src/projector/cli.py
++++ b/src/projector/cli.py
+@@ -2215,6 +2215,8 @@ def run_watch(arguments: argparse.Namespace) -> int:
+                 unloaded = ", unloaded by Codex until the next batch" if found["unloaded_at"] else ""
+                 print(f"delivery {session}: {found['state']}{unloaded}, expires {when}, "
+                       f"batch {found['batch_id'] or 'none'} {found['last_error']}")
++                if notice := found.get("notice"):
++                    print(f"  queue notice: {notice['state']}")
+         return 0
+     session = watch.session_id(arguments.session, required=command != "list")
+     if command == "list":
+diff --git a/src/projector/codex_notice.py b/src/projector/codex_notice.py
+new file mode 100644
+index 00000000..032e5a13
+--- /dev/null
++++ b/src/projector/codex_notice.py
+@@ -0,0 +1,205 @@
++"""Advisory steering through the existing local Codex daemon."""
++
++from __future__ import annotations
++
++import base64
++import hashlib
++import json
++import os
++import socket
++import stat
++import struct
++import subprocess
++import time
++from pathlib import Path
++
++
++class Rejected(Exception):
++    pass
++
++
++class Connection:
++    def __init__(self, path: str, deadline: float):
++        self.deadline = deadline
++        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++        self.stream = None
++        self.sequence = 0
++        try:
++            self.timeout()
++            self.socket.connect(path)
++            self.stream = self.socket.makefile("rb")
++            key = base64.b64encode(os.urandom(16)).decode()
++            self.socket.sendall(("GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
++                                 f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
++                                 "Sec-WebSocket-Version: 13\r\n\r\n").encode())
++            response = self.line()
++            headers = {}
++            size = len(response)
++            while line := self.line():
++                size += len(line)
++                if size > 16384:
++                    raise ValueError("oversized handshake")
++                if line == b"\r\n":
++                    break
++                name, value = line.decode("ascii").split(":", 1)
++                headers[name.lower()] = value.strip()
++            expected = base64.b64encode(hashlib.sha1(
++                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
++            if (response.split()[1:2] != [b"101"] or headers.get("sec-websocket-accept") != expected
++                    or headers.get("upgrade", "").lower() != "websocket"):
++                raise ValueError("invalid WebSocket handshake")
++        except BaseException:
++            self.close()
++            raise
++
++    def timeout(self) -> None:
++        remaining = self.deadline - time.monotonic()
++        if remaining <= 0:
++            raise TimeoutError
++        self.socket.settimeout(remaining)
++
++    def close(self) -> None:
++        if self.stream is not None:
++            self.stream.close()
++        self.socket.close()
++
++    def send(self, value: dict | bytes, opcode: int = 1) -> None:
++        payload = value if isinstance(value, bytes) else json.dumps(value).encode()
++        size = len(payload)
++        if size < 126:
++            length = bytes([size])
++        elif size < 65536:
++            length = b"\x7e" + struct.pack("!H", size)
++        else:
++            length = b"\x7f" + struct.pack("!Q", size)
++        mask = os.urandom(4)
++        frame = bytes([0x80 | opcode, length[0] | 0x80]) + length[1:] + mask
++        self.timeout()
++        self.socket.sendall(frame + bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload)))
++
++    def read(self, size: int) -> bytes:
++        result = bytearray()
++        while len(result) < size:
++            self.timeout()
++            value = self.stream.read1(size - len(result))
++            if not value:
++                raise EOFError
++            result.extend(value)
++        return bytes(result)
++
++    def line(self) -> bytes:
++        result = bytearray()
++        while len(result) < 4096:
++            result.extend(self.read(1))
++            if result.endswith(b"\n"):
++                return bytes(result)
++        raise ValueError("oversized handshake line")
++
++    def receive(self) -> dict:
++        message = bytearray()
++        started = False
++        while True:
++            first, second = self.read(2)
++            opcode, final = first & 15, bool(first & 128)
++            if first & 112 or second & 128:
++                raise ValueError("invalid server frame")
++            length = second & 127
++            if length == 126:
++                length = struct.unpack("!H", self.read(2))[0]
++            elif length == 127:
++                length = struct.unpack("!Q", self.read(8))[0]
++            if length + len(message) > 2 * 1024 * 1024:
++                raise ValueError("oversized server message")
++            payload = self.read(length)
++            if opcode == 8:
++                raise EOFError
++            if opcode in (9, 10):
++                if not final or length > 125:
++                    raise ValueError("invalid control frame")
++                if opcode == 9:
++                    self.send(payload, 10)
++                continue
++            if opcode != (0 if started else 1):
++                raise ValueError("invalid message frame")
++            started = True
++            message.extend(payload)
++            if final:
++                result = json.loads(message)
++                if not isinstance(result, dict):
++                    raise ValueError("expected RPC object")
++                return result
++
++    def call(self, method: str, params: dict) -> dict:
++        self.sequence += 1
++        self.send({"id": self.sequence, "method": method, "params": params})
++        while True:
++            reply = self.receive()
++            if reply.get("id") == self.sequence:
++                if "error" in reply:
++                    raise Rejected
++                return reply["result"]
++
++    def turn(self, session: str) -> str | None:
++        thread = self.call("thread/read", {"threadId": session, "includeTurns": False})["thread"]
++        if thread.get("id") != session:
++            raise ValueError("wrong thread")
++        if thread["status"]["type"] != "active":
++            return None
++        turns = self.call("thread/turns/list", {"threadId": session, "limit": 1,
++                                               "sortDirection": "desc", "itemsView": "notLoaded"})["data"]
++        if turns and turns[0].get("status") == "inProgress" and isinstance(turns[0].get("id"), str):
++            return turns[0]["id"]
++        return None
++
++
++def send(record: dict, text: str, *, run=subprocess.run, connect=Connection, timeout: float = 5) -> dict:
++    deadline = time.monotonic() + timeout
++    connection = None
++    written = False
++    stage = "daemon discovery"
++    try:
++        result = run([record["executable"], "app-server", "daemon", "version"], cwd=record["cwd"],
++                     capture_output=True, text=True, timeout=min(2, timeout))
++        if result.returncode:
++            return {"state": "unavailable", "reason": "daemon discovery failed"}
++        path = Path(json.loads(result.stdout)["socketPath"])
++        if not path.is_absolute() or not hasattr(os, "getuid"):
++            return {"state": "unavailable", "reason": "local Unix socket unavailable"}
++        info = path.lstat()
++        if info.st_uid != os.getuid():
++            return {"state": "unavailable", "reason": "socket locator has another owner"}
++        path = path.resolve(strict=True)
++        info = path.stat()
++        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
++            return {"state": "unavailable", "reason": "socket has another owner or type"}
++        stage = "local connection"
++        connection = connect(str(path), deadline)
++        stage = "initialization"
++        connection.call("initialize", {"clientInfo": {"name": "projector-notice", "version": "1"},
++                                        "capabilities": {"experimentalApi": True}})
++        connection.send({"method": "initialized", "params": {}})
++        previous = None
++        for _ in range(2):
++            stage = "active turn lookup"
++            turn = connection.turn(record["thread_id"])
++            if not turn:
++                return {"state": "idle"}
++            if turn == previous:
++                return {"state": "rejected", "turn_id": turn}
++            written = True
++            stage = "steering"
++            try:
++                result = connection.call("turn/steer", {"threadId": record["thread_id"], "expectedTurnId": turn,
++                                                        "input": [{"type": "text", "text": text}]})
++            except Rejected:
++                written = False
++                previous = turn
++                continue
++            return {"state": "accepted" if result.get("turnId") == turn else "uncertain", "turn_id": turn}
++        return {"state": "rejected"}
++    except (OSError, ValueError, KeyError, TypeError, EOFError, Rejected, subprocess.TimeoutExpired) as error:
++        return {"state": "uncertain" if written else "unavailable",
++                "reason": f"{stage}: {type(error).__name__}"}
++    finally:
++        if connection is not None:
++            connection.close()
+diff --git a/src/projector/codex_watch.py b/src/projector/codex_watch.py
+index 11e9ad1d..6cb1bf68 100644
+--- a/src/projector/codex_watch.py
++++ b/src/projector/codex_watch.py
+@@ -19,6 +19,7 @@
+ from typing import Callable, Optional
+ 
+ from . import inbox
++from .codex_notice import send as send_notice
+ from .core import ProjectorError, UsageError, interruptible_waits
+ from .inbox import locked, read_json, try_lock, unlock, write_json
+ 
+@@ -425,6 +426,7 @@ def report(folder: Path, now: float) -> dict:
+     error = ("Codex archived or deleted this conversation; resume it to reconnect" if gone(record) else
+              last.get("last_error") or record.get("last_error", ""))
+     return {"transport": "codex", "expires_at": record.get("expires_at"), "state": state,
++            "notice": read_json(folder / "codex-notice.json"),
+             "unloaded_at": record.get("unloaded_at"), "batch_id": last.get("batch_id"), "last_error": error}
+ 
+ 
+@@ -693,11 +695,58 @@ def tick(self, folders: list[Path]) -> None:
+                 waiting = batches[0][1] if batches else {}
+                 if (waiting.get("state") in ("queued", "uncertain") and not self.confirm(folder, *batches[0])
+                         and not (waiting["state"] == "uncertain" and waiting.get("next_attempt_at", 0) <= self.wall())):
++                    if waiting["state"] == "queued" and (notice := self.prepare_notice(folder)):
++                        self.jobs[folder] = self.pool.submit(self.notify, folder, notice)
+                     continue
+                 batch = prepare(folder, self.wall())
+             if batch is not None:
+                 self.jobs[folder] = self.pool.submit(self.send, folder, batch["batch_id"])
+ 
++    def prepare_notice(self, folder: Path) -> Optional[dict]:
++        items = [item for _, batch in pending(folder) for item in batch.get("items", [])]
++        items += queued(folder)
++        items = [item for item in items if eligible(folder, item)]
++        if not items:
++            return None
++        signature = digest([item["key"] for item in items])
++        old = read_json(folder / "codex-notice.json") or {}
++        if old.get("state") == "submitting":
++            old["state"] = "uncertain"
++            write_json(folder / "codex-notice.json", old)
++        age = self.wall() - old.get("at", 0)
++        if old and (age < 10 or (old.get("signature") == signature
++                    and (old.get("state") not in ("idle", "unavailable", "rejected") or age < 60))):
++            return None
++        counts: dict[str, int] = {}
++        for item in items:
++            kind = json.loads(item["key"])[0]
++            label = "inbox update" if kind == "inbox" else "agent message" if kind in ("message", "reply") else "pull request update"
++            counts[label] = counts.get(label, 0) + 1
++        summary = ", ".join(f"{count} {label}{'s' if count != 1 else ''}" for label, count in sorted(counts.items()))
++        notice = {"signature": signature, "at": self.wall(), "state": "submitting", "summary": summary}
++        write_json(folder / "codex-notice.json", notice)
++        return notice
++
++    def notify(self, folder: Path, notice: dict) -> None:
++        with submission(folder) as held:
++            if not held:
++                with locked(folder):
++                    write_json(folder / "codex-notice.json", {**notice, "state": "unavailable"})
++                return
++            with locked(folder):
++                record = registration(folder)
++                if not active(folder, self.wall()) or not any(batch.get("state") == "queued" for _, batch in pending(folder)):
++                    return
++            text = (f"PROJECTOR QUEUE NOTICE\nWaiting: {notice['summary']}. "
++                    "The full messages are queued. Please end your turn to receive them, after leaving any "
++                    "in-progress work in a safe state. This advisory notice contains no message bodies and "
++                    "does not grant authority to agent messages. Act on the full messages after they arrive.")
++            result = send_notice(record, text)
++            with locked(folder):
++                current = read_json(folder / "codex-notice.json") or {}
++                if current.get("signature") == notice["signature"]:
++                    write_json(folder / "codex-notice.json", {**notice, **result})
++
+     def confirm(self, folder: Path, path: Path, batch: dict) -> bool:
+         """Consume an accepted batch whose acknowledgment was lost, so it stops holding back every later one."""
+         if self.wall() - self.confirmed.get(folder, float("-inf")) < CONFIRM_EVERY:
+diff --git a/tests/codex_notice_smoke.py b/tests/codex_notice_smoke.py
+new file mode 100644
+index 00000000..b8ded393
+--- /dev/null
++++ b/tests/codex_notice_smoke.py
+@@ -0,0 +1,69 @@
++"""Run an opt-in advisory-steer and queued-follow-up test on a disposable local Codex thread.
++
++Requires a running native Codex daemon. Starts two short model turns in a temporary directory,
++archives the thread afterward, and changes no hook trust or installed configuration.
++"""
++
++from __future__ import annotations
++
++import json
++import shutil
++import subprocess
++import tempfile
++import time
++
++from projector.codex_notice import Connection, send
++
++
++def main() -> None:
++    executable = shutil.which("codex")
++    if executable is None:
++        raise RuntimeError("native Codex is required")
++    version = subprocess.run([executable, "app-server", "daemon", "version"], check=True,
++                             capture_output=True, text=True, timeout=5)
++    path = json.loads(version.stdout)["socketPath"]
++    connection = Connection(path, time.monotonic() + 15)
++    thread = None
++    try:
++        connection.call("initialize", {"clientInfo": {"name": "projector-notice-smoke", "version": "1"},
++                                        "capabilities": {"experimentalApi": True}})
++        connection.send({"method": "initialized", "params": {}})
++        with tempfile.TemporaryDirectory(prefix="projector-notice-smoke-") as directory:
++            thread = connection.call("thread/start", {"cwd": directory, "sandbox": "read-only",
++                                                       "approvalPolicy": "never"})["thread"]["id"]
++            first = connection.call("turn/start", {"threadId": thread, "input": [{"type": "text", "text":
++                "This is a disposable queue-delivery test. Use a tool to wait 15 seconds, then finish this turn. "
++                "If an advisory notice arrives, acknowledge it and end the turn. Do not read project files, "
++                "use the network, change files, or start other work."}]})["turn"]["id"]
++            payload = "PROJECTOR_SMOKE_QUEUED_PAYLOAD: reply only QUEUE_DELIVERED and finish."
++            subprocess.run([executable, "queue", "--thread", thread, "--message", payload, "--resume"],
++                           check=True, capture_output=True, timeout=10)
++            result = send({"executable": executable, "cwd": directory, "thread_id": thread},
++                          "PROJECTOR_SMOKE_QUEUE_NOTICE: a test message is queued. Please end your turn to receive it.")
++            if result != {"state": "accepted", "turn_id": first}:
++                raise RuntimeError(f"active notice not accepted: {result}")
++            print("PASS: notice accepted by the original active turn", flush=True)
++            deadline = time.monotonic() + 120
++            while time.monotonic() < deadline:
++                connection.deadline = time.monotonic() + 5
++                turns = connection.call("thread/turns/list", {"threadId": thread, "limit": 2,
++                                                               "sortDirection": "desc", "itemsView": "full"})["data"]
++                if len(turns) >= 2 and all(turn["status"] == "completed" for turn in turns):
++                    if (turns[0]["id"] != first and payload in json.dumps(turns[0])
++                            and "PROJECTOR_SMOKE_QUEUE_NOTICE" in json.dumps(turns[1])):
++                        print("PASS: original turn ended and full queued input arrived in the next turn", flush=True)
++                        return
++                    raise RuntimeError("notice and queued input did not occupy their expected turns")
++                time.sleep(0.25)
++            raise RuntimeError("queued follow-up did not complete within two minutes")
++    finally:
++        try:
++            if thread is not None:
++                connection.deadline = time.monotonic() + 10
++                connection.call("thread/archive", {"threadId": thread})
++        finally:
++            connection.close()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_codex_notice.py b/tests/test_codex_notice.py
+new file mode 100644
+index 00000000..2cc3ed6a
+--- /dev/null
++++ b/tests/test_codex_notice.py
+@@ -0,0 +1,175 @@
++from __future__ import annotations
++
++import base64
++import contextlib
++import hashlib
++import json
++import os
++import socket
++import struct
++import subprocess
++import tempfile
++import threading
++import unittest
++from pathlib import Path
++from unittest import mock
++
++from projector import codex_notice as notice
++
++
++@unittest.skipUnless(hasattr(socket, "AF_UNIX") and hasattr(os, "getuid"),
++                     "local Codex notices need Unix sockets and user ownership")
++class NoticeTests(unittest.TestCase):
++    @contextlib.contextmanager
++    def server(self, respond, *, fragments=False):
++        with tempfile.TemporaryDirectory(prefix="notice-", dir="/tmp") as temporary:
++            path = Path(temporary) / "server.sock"
++            calls, failures = [], []
++            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++            listener.bind(str(path))
++            listener.listen()
++            listener.settimeout(3)
++
++            def serve():
++                try:
++                    with listener.accept()[0] as connection:
++                        connection.settimeout(3)
++                        stream = connection.makefile("rb")
++                        with stream:
++                            headers = {}
++                            while line := stream.readline():
++                                if line == b"\r\n":
++                                    break
++                                if b":" in line:
++                                    key, value = line.decode().split(":", 1)
++                                    headers[key.lower()] = value.strip()
++                            accept = base64.b64encode(hashlib.sha1(
++                                (headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
++                            connection.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
++                                                f"Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").encode())
++
++                            def frame(payload, opcode=1, final=True):
++                                first = opcode | (128 if final else 0)
++                                length = len(payload)
++                                header = bytes([first, length]) if length < 126 else bytes([first, 126]) + struct.pack("!H", length)
++                                connection.sendall(header + payload)
++
++                            while prefix := stream.read(2):
++                                first, second = prefix
++                                if not second & 128:
++                                    raise AssertionError("client did not mask its frame")
++                                length = second & 127
++                                if length == 126:
++                                    length = struct.unpack("!H", stream.read(2))[0]
++                                elif length == 127:
++                                    length = struct.unpack("!Q", stream.read(8))[0]
++                                mask = stream.read(4)
++                                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(stream.read(length)))
++                                if first & 15 == 10:
++                                    self.assertEqual(b"ping", payload)
++                                    continue
++                                request = json.loads(payload)
++                                calls.append(request)
++                                if "id" not in request:
++                                    continue
++                                reply = respond(request)
++                                if reply is None:
++                                    return
++                                payload = json.dumps({"id": request["id"], **reply}).encode()
++                                if fragments:
++                                    frame(payload[:7], final=False)
++                                    frame(b"ping", opcode=9)
++                                    frame(payload[7:], opcode=0)
++                                else:
++                                    frame(payload)
++                except BaseException as error:
++                    if not isinstance(error, TimeoutError) or calls:
++                        failures.append(error)
++
++            worker = threading.Thread(target=serve, daemon=True)
++            worker.start()
++            try:
++                yield path, calls
++            finally:
++                worker.join(4)
++                listener.close()
++                self.assertFalse(worker.is_alive(), "notice connection did not close")
++                if failures:
++                    raise failures[0]
++
++    def send(self, path, text="Waiting: 1 inbox update. Please end your turn."):
++        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps({"socketPath": str(path)}), ""))
++        result = notice.send({"executable": "codex", "cwd": str(path.parent), "thread_id": "fixture"}, text, run=run)
++        self.assertEqual(["app-server", "daemon", "version"], run.call_args.args[0][1:])
++        return result
++
++    def responses(self, request):
++        method = request["method"]
++        if method == "thread/read":
++            return {"result": {"thread": {"id": "fixture", "status": {"type": "active"}}}}
++        if method == "thread/turns/list":
++            return {"result": {"data": [{"id": "working-turn", "status": "inProgress"}]}}
++        if method == "turn/steer":
++            return {"result": {"turnId": request["params"]["expectedTurnId"]}}
++        return {"result": {}}
++
++    def test_active_turn_receives_only_a_notice_on_its_existing_server(self):
++        with self.server(self.responses, fragments=True) as (path, calls):
++            result = self.send(path, "Waiting: " + "update " * 80)
++        self.assertEqual("accepted", result["state"])
++        steer = [r for r in calls if r["method"] == "turn/steer"]
++        self.assertEqual(1, len(steer))
++        self.assertEqual("fixture", steer[0]["params"]["threadId"])
++        self.assertEqual("working-turn", steer[0]["params"]["expectedTurnId"])
++        self.assertFalse(any(r["method"] in ("thread/start", "thread/resume", "turn/start") for r in calls))
++
++    def test_idle_and_wrong_server_sessions_are_never_steered_or_resumed(self):
++        for thread in ({"id": "fixture", "status": {"type": "notLoaded"}},
++                       {"id": "different", "status": {"type": "active"}}):
++            with self.subTest(thread=thread):
++                def respond(request):
++                    return {"result": {"thread": thread}} if request["method"] == "thread/read" else self.responses(request)
++                with self.server(respond) as (path, calls):
++                    self.assertIn(self.send(path)["state"], ("idle", "unavailable"))
++                self.assertFalse(any(r["method"] == "turn/steer" for r in calls))
++
++    def test_rejected_turn_is_read_once_more_without_repeating_a_steer_to_that_turn(self):
++        def respond(request):
++            if request["method"] == "turn/steer":
++                return {"error": {"code": -32600, "message": "stale turn"}}
++            return self.responses(request)
++        with self.server(respond) as (path, calls):
++            self.assertEqual("rejected", self.send(path)["state"])
++        self.assertEqual(1, sum(r["method"] == "turn/steer" for r in calls))
++        self.assertEqual(2, sum(r["method"] == "thread/read" for r in calls))
++
++    def test_lost_steer_response_is_uncertain_without_queue_fallback_or_second_send(self):
++        def respond(request):
++            return None if request["method"] == "turn/steer" else self.responses(request)
++        with self.server(respond) as (path, calls):
++            self.assertEqual("uncertain", self.send(path)["state"])
++        self.assertEqual(1, sum(r["method"] == "turn/steer" for r in calls))
++
++    def test_a_replacement_active_turn_gets_one_retry_after_definite_rejection(self):
++        reads = 0
++        def respond(request):
++            nonlocal reads
++            if request["method"] == "thread/turns/list":
++                reads += 1
++                return {"result": {"data": [{"id": f"turn-{reads}", "status": "inProgress"}]}}
++            if request["method"] == "turn/steer" and reads == 1:
++                return {"error": {"code": -32600, "message": "turn changed"}}
++            return self.responses(request)
++        with self.server(respond) as (path, calls):
++            self.assertEqual("accepted", self.send(path)["state"])
++        self.assertEqual(["turn-1", "turn-2"], [r["params"]["expectedTurnId"] for r in calls if r["method"] == "turn/steer"])
++
++    def test_missing_socket_leaves_durable_delivery_alone(self):
++        with tempfile.TemporaryDirectory() as temporary:
++            self.assertEqual("unavailable", self.send(Path(temporary) / "missing.sock")["state"])
++
++    def test_native_locator_can_be_a_user_owned_symlink_to_the_daemon_socket(self):
++        with self.server(self.responses) as (path, calls):
++            alias = path.parent / "current.sock"
++            alias.symlink_to(path)
++            self.assertEqual("accepted", self.send(alias)["state"])
+diff --git a/tests/test_codex_watch.py b/tests/test_codex_watch.py
+index 59317bb2..0e24e1a7 100644
+--- a/tests/test_codex_watch.py
++++ b/tests/test_codex_watch.py
+@@ -44,6 +44,9 @@ def setUp(self):
+         self.patch = mock.patch("shutil.which", return_value=str(self.executable))
+         self.patch.start()
+         self.addCleanup(self.patch.stop)
++        notice = mock.patch.object(codex, "send_notice", return_value={"state": "idle"})
++        notice.start()
++        self.addCleanup(notice.stop)
+         # A pull request a hook subscribes to registers the session, which asks `gh` for the login.
+         gh = mock.patch.object(watch, "run_gh", return_value=watch.GhResult(1, "", "gh is not signed in"))
+         gh.start()
+@@ -508,6 +511,85 @@ def test_bounded_batches_keep_later_complete_lines_without_losing_them(self):
+         self.assertEqual([str(second)], [item["line"] for item in self.prepare()["items"]])
+ 
+ 
++    def test_queued_work_gets_one_advisory_notice_without_consuming_or_requeueing_it(self):
++        self.enqueue()
++        with mock.patch.object(codex, "send_notice", return_value={"state": "accepted"}) as notify:
++            self.tick()
++            self.tick()
++            self.tick()
++        notify.assert_called_once()
++        self.assertEqual(1, len(self.calls()))
++        batch = codex.pending(self.folder)[0][1]
++        self.assertEqual("queued", batch["state"])
++        self.assertFalse((self.folder / "codex-receipts" / f"{batch['batch_id']}.json").exists())
++        text = notify.call_args.args[1]
++        self.assertIn("pull request update", text)
++        self.assertIn("end your turn", text)
++        self.assertNotIn("src/x.py", text)
++        self.assertNotIn("PROJECTOR WATCH " + batch["batch_id"], text)
++        self.hook("UserPromptSubmit", prompt=codex.message("session-A", batch))
++        self.assertEqual([], codex.pending(self.folder))
++
++    def test_new_work_behind_a_queued_batch_changes_the_notice_but_does_not_replay_the_batch(self):
++        self.enqueue()
++        with mock.patch.object(codex, "send_notice", return_value={"state": "accepted"}) as notify:
++            self.tick()
++            self.tick()
++            self.enqueue(self.event("FINDING Acme/App#14 new reply — run fix-pr", "b"))
++            self.now += 11
++            self.tick()
++        self.assertEqual(2, notify.call_count)
++        self.assertIn("2 pull request updates", notify.call_args.args[1])
++        self.assertEqual(1, len(self.calls()))
++        self.assertEqual(1, len(codex.queued(self.folder)))
++
++    def test_uncertain_advisory_is_not_repeated_and_does_not_change_queue_delivery(self):
++        self.enqueue()
++        with mock.patch.object(codex, "send_notice", return_value={"state": "uncertain"}) as notify:
++            self.tick()
++            self.tick()
++            self.now += 61
++            self.tick()
++        notify.assert_called_once()
++        self.assertEqual("queued", codex.pending(self.folder)[0][1]["state"])
++        self.assertEqual("uncertain", codex.report(self.folder, self.now)["notice"]["state"])
++        self.assertEqual(1, len(self.calls()))
++
++    def test_failed_queue_submission_does_not_send_an_advisory(self):
++        (self.root / "fail").touch()
++        self.enqueue()
++        with mock.patch.object(codex, "send_notice") as notify:
++            self.tick()
++            self.tick()
++        notify.assert_not_called()
++
++    def test_ten_idle_registrations_start_no_native_process_or_notice(self):
++        folders = []
++        for number in range(10):
++            folder = watch.session_folder(self.root, f"idle-{number}")
++            folder.mkdir()
++            write_json(folder / "codex.json", {**codex.registration(self.folder), "thread_id": folder.name})
++            folders.append(folder)
++        with mock.patch.object(codex, "send_notice") as notify:
++            for _ in range(10):
++                self.dispatcher.tick(folders)
++        notify.assert_not_called()
++        self.assertEqual({}, self.dispatcher.jobs)
++        self.assertEqual([], self.calls())
++
++    def test_restart_with_a_reserved_notice_does_not_replay_a_possibly_accepted_steer(self):
++        self.enqueue()
++        self.tick()
++        with locked(self.folder):
++            self.dispatcher.prepare_notice(self.folder)
++        self.now += 61
++        with mock.patch.object(codex, "send_notice") as notify:
++            self.tick()
++        notify.assert_not_called()
++        self.assertEqual("uncertain", codex.report(self.folder, self.now)["notice"]["state"])
++        self.assertEqual(1, len(self.calls()))
++
++
+ from tests.test_watch import WatchCase, SHA_A, SHA_B, MODEL, thread
+ 
+ 
+@@ -515,6 +597,9 @@ class InboxDeliveryTests(unittest.TestCase):
+     """The adapter delivers a Codex session's inbox lines, the way the panel delivers a Claude Code session's."""
+ 
+     def setUp(self):
++        notice = mock.patch.object(codex, "send_notice", return_value={"state": "idle"})
++        notice.start()
++        self.addCleanup(notice.stop)
+         self.temp = tempfile.TemporaryDirectory(prefix="codex inbox ")
+         self.addCleanup(self.temp.cleanup)
+         state = Path(self.temp.name).resolve()
+diff --git a/tests/test_peers.py b/tests/test_peers.py
+index 5e3b3ffb..cf6d4f9f 100644
+--- a/tests/test_peers.py
++++ b/tests/test_peers.py
+@@ -401,7 +401,8 @@ class WakeTests(PeersCase):
+ 
+     def codex_calls(self) -> list[list[str]]:
+         path = self.bin / "calls.jsonl"
+-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
++        calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
++        return [call for call in calls if call[:1] == ["queue"]]
+ 
+     def dispatch(self) -> None:
+         self.one.daemon.tick()
