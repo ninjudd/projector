@@ -1,0 +1,135 @@
+{
+ "version": 1,
+ "name": "Codex queued message notice",
+ "project": "watch-daemon/codex-steering",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 686,
+  "title": "Notify active Codex turns about queued messages",
+  "head": "ff65e30252016f921640e2e9509d0d3d47aa5503",
+  "headRef": "codex-queued-message-notice",
+  "base": "076778c2995d0fec3e301d374d535c6040ff61b9",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "Projector's watch daemon delivers pull request events, inbox answers, and agent messages to a Codex session with <code>codex queue --resume</code>. Codex holds a queued message until the session's current turn ends. An agent that keeps working, or waits for an inbox answer, can therefore leave that answer queued for as long as it keeps going.",
+   "This pull request keeps the queue as the only way full messages travel, and adds a short <b>notice</b>. While a batch sits <code>queued</code>, the daemon connects to the user's own local Codex daemon and uses Codex's <code>turn/steer</code> request to add a line to the active turn: how many pull request updates, inbox updates, and agent messages are waiting, and a request to leave the work safe and end the turn. The notice carries no message text, so it can never deliver, acknowledge, or settle anything by itself.",
+   "The plan under <code>docs/projects/watch-daemon/codex-steering</code> started as a design to send inbox answers themselves through <code>turn/steer</code>. It is now <code>completed</code> and records this smaller queue-plus-notice design instead."
+  ],
+  "cards": [
+   {
+    "id": "terms",
+    "title": "Terms",
+    "html": "<ul class=\"tight\"><li><b>Batch</b>: a group of waiting lines the daemon submits to Codex in one <code>codex queue</code> call. Its state is <code>queued</code> once Codex accepts it, and it is consumed when the session's hook sees it arrive.</li><li><b>Turn</b>: one round of model work in a Codex thread. Only an active turn can take a steer.</li><li><b>Steer</b>: Codex's <code>turn/steer</code> request, which appends input to a running turn. <code>expectedTurnId</code> makes it fail rather than land in a different turn.</li><li><b>Signature</b>: a hash of the waiting items' keys, which the daemon uses to avoid repeating a notice for the same work.</li></ul>"
+   },
+   {
+    "id": "history",
+    "title": "Review so far",
+    "html": "<ul class=\"tight\"><li>The first review found that the notice's discovery subprocess broke <code>tests.test_peers.WakeTests</code>; <code>e9d7e90</code> filters that fixture to <code>queue</code> calls, and the finding is fixed.</li><li>The review of <code>e9d7e90</code> was clean, with two suggestions: record a notice that was never sent as not sent, and mention that a rejected notice also retries.</li><li><code>ff65e30</code> takes both suggestions, and its incremental review is clean.</li></ul>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "client",
+   "title": "The notice client",
+   "kicker": "A small WebSocket client that steers one active turn through the local Codex daemon",
+   "intro": [
+    "<code>codex_notice.send</code> does everything needed to put one line of text into a session's running turn, and nothing else. It asks the registered <code>codex</code> executable where its daemon's control socket is, checks that the socket belongs to the current user, connects with a minimal WebSocket client, and speaks Codex's JSON-RPC.",
+    "It reads the exact thread first. When the thread is not active, or its newest turn is not <code>inProgress</code>, it returns <code>idle</code> and sends nothing. Otherwise it steers that turn with <code>expectedTurnId</code>. When Codex rejects the steer because the turn changed, it reads once more and steers only a different turn. It reports <code>uncertain</code> when the connection fails after the steer might have been written, so the caller never repeats a notice that may already have arrived.",
+    "Every subprocess, read, and write shares one five-second deadline, and the discovery call gets at most two seconds of it."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "src/projector/codex_notice.py",
+     "note": "New module: <code>Connection</code> is the WebSocket and RPC client, and <code>send</code> is the discovery, ownership check, and steer.",
+     "checks": [
+      {
+       "kind": "verify",
+       "text": "The socket locator and the socket it resolves to must both be owned by the current user, and the resolved path must be a socket, before the client connects. Checked by reading <code>send</code> and the symlink test.",
+       "line": 173
+      },
+      {
+       "kind": "context",
+       "text": "<code>written</code> becomes true just before the steer is sent, so any failure after that point reports <code>uncertain</code> rather than <code>unavailable</code>. The daemon never retries an uncertain notice for the same work.",
+       "line": 189
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "dispatch",
+   "title": "Scheduling notices in the daemon",
+   "kicker": "When the dispatcher sends a notice, and how it avoids repeating one",
+   "intro": [
+    "Each second the daemon's <code>Dispatcher.tick</code> looks at every registered Codex session. When the oldest pending batch is <code>queued</code>, it used to do nothing more. Now it calls <code>prepare_notice</code>, which counts the eligible items in pending batches and in the queue behind them, hashes their keys into a signature, and reserves that signature in <code>codex-notice.json</code> under the session lock.",
+    "The reservation is what keeps notices rare:",
+    "<ul><li>No notice within ten seconds of the last one, whatever changed.</li><li>An <code>accepted</code>, <code>uncertain</code>, or still-<code>submitting</code> notice is never repeated for the same signature. A daemon that stopped mid-notice leaves <code>submitting</code>, which the next pass turns into <code>uncertain</code>.</li><li>An <code>idle</code>, <code>unavailable</code>, or <code>rejected</code> notice retries after a minute while the same work waits.</li></ul>",
+    "<code>notify</code> then runs in the same four-worker pool as queue submissions, outside the session lock. It holds the submission lock while it works, so it never overlaps a queue submission for that session. <code>project watch status</code> prints the notice's state on a line of its own, and its JSON carries the whole record."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "src/projector/codex_watch.py",
+     "note": "<code>tick</code> schedules a notice for a <code>queued</code> batch; <code>prepare_notice</code> deduplicates and counts; <code>notify</code> sends it; <code>report</code> exposes it.",
+     "checks": [
+      {
+       "kind": "verify",
+       "line": 739,
+       "text": "When this check finds the session inactive or no batch queued, <code>notify</code> records the notice as <code>idle</code> rather than leaving it <code>submitting</code>, so <code>prepare_notice</code> retries it after a minute instead of reading it as <code>uncertain</code> and suppressing it for good. Checked by reading <code>prepare_notice</code> and by the test of a session whose registration expires and comes back."
+      }
+     ]
+    },
+    {
+     "path": "src/projector/cli.py",
+     "note": "<code>watch status</code> prints <code>queue notice: &lt;state&gt;</code> under a Codex session's delivery line."
+    }
+   ]
+  },
+  {
+   "id": "tests",
+   "title": "Tests",
+   "kicker": "Protocol tests against a fake socket server, dispatcher tests, and an opt-in live smoke test",
+   "intro": [
+    "<code>tests/test_codex_notice.py</code> runs a real Unix-socket WebSocket server in a thread, so the client's handshake, masking, fragmented replies, and ping handling run for real. The dispatcher tests in <code>tests/test_codex_watch.py</code> replace <code>send_notice</code> with a mock and check that the queued batch is never consumed, resubmitted, or replaced by the notice. <code>tests/codex_notice_smoke.py</code> is not part of the suite; it needs a running Codex daemon and runs two short model turns in a throwaway thread."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "tests/test_codex_notice.py"
+    },
+    {
+     "path": "tests/test_codex_watch.py",
+     "note": "Dispatcher tests for the notice, including one where the session goes inactive before the notice is sent and then registers again, which must still get a notice."
+    },
+    {
+     "path": "tests/test_peers.py",
+     "note": "The fake <code>codex</code> logs every call, so <code>codex_calls</code> now keeps only <code>queue</code> calls and ignores the notice's daemon discovery."
+    },
+    {
+     "path": "tests/codex_notice_smoke.py"
+    }
+   ]
+  },
+  {
+   "id": "docs",
+   "title": "Documentation and plan",
+   "kicker": "The CLI reference and the completed plan",
+   "intro": [
+    "<code>docs/cli.md</code> describes the notice in the Codex delivery section. The plan is rewritten around the queue-plus-notice design and marked <code>completed</code>, with § 8 recording the outcome and the live smoke test's result."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "docs/cli.md"
+    },
+    {
+     "path": "docs/projects/watch-daemon/codex-steering/readme.md"
+    }
+   ]
+  }
+ ]
+}
