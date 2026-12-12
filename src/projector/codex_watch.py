@@ -736,6 +736,7 @@ class Dispatcher:
             with locked(folder):
                 record = registration(folder)
                 if not active(folder, self.wall()) or not any(batch.get("state") == "queued" for _, batch in pending(folder)):
+                    write_json(folder / "codex-notice.json", {**notice, "state": "idle"})
                     return
             text = (f"PROJECTOR QUEUE NOTICE\nWaiting: {notice['summary']}. "
                     "The full messages are queued. Please end your turn to receive them, after leaving any "

@@ -563,6 +563,22 @@ else:
             self.tick()
         notify.assert_not_called()
 
+    def test_skipped_notice_retries_after_the_session_becomes_active_again(self):
+        self.enqueue()
+        self.tick()
+        with locked(self.folder):
+            notice = self.dispatcher.prepare_notice(self.folder)
+            write_json(self.folder / "codex.json", {**codex.registration(self.folder), "expires_at": self.now})
+        with mock.patch.object(codex, "send_notice", return_value={"state": "accepted"}) as notify:
+            self.dispatcher.notify(self.folder, notice)
+            notify.assert_not_called()
+            self.now += 61
+            codex.register(self.folder, "session-A", str(self.root), self.now)
+            self.tick()
+        notify.assert_called_once()
+        self.assertEqual("queued", codex.pending(self.folder)[0][1]["state"])
+        self.assertEqual(1, len(self.calls()))
+
     def test_ten_idle_registrations_start_no_native_process_or_notice(self):
         folders = []
         for number in range(10):
