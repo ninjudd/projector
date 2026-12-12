@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import inbox
+from .codex_notice import send as send_notice
 from .core import ProjectorError, UsageError, interruptible_waits
 from .inbox import locked, read_json, try_lock, unlock, write_json
 
@@ -425,6 +426,7 @@ def report(folder: Path, now: float) -> dict:
     error = ("Codex archived or deleted this conversation; resume it to reconnect" if gone(record) else
              last.get("last_error") or record.get("last_error", ""))
     return {"transport": "codex", "expires_at": record.get("expires_at"), "state": state,
+            "notice": read_json(folder / "codex-notice.json"),
             "unloaded_at": record.get("unloaded_at"), "batch_id": last.get("batch_id"), "last_error": error}
 
 
@@ -693,10 +695,57 @@ class Dispatcher:
                 waiting = batches[0][1] if batches else {}
                 if (waiting.get("state") in ("queued", "uncertain") and not self.confirm(folder, *batches[0])
                         and not (waiting["state"] == "uncertain" and waiting.get("next_attempt_at", 0) <= self.wall())):
+                    if waiting["state"] == "queued" and (notice := self.prepare_notice(folder)):
+                        self.jobs[folder] = self.pool.submit(self.notify, folder, notice)
                     continue
                 batch = prepare(folder, self.wall())
             if batch is not None:
                 self.jobs[folder] = self.pool.submit(self.send, folder, batch["batch_id"])
+
+    def prepare_notice(self, folder: Path) -> Optional[dict]:
+        items = [item for _, batch in pending(folder) for item in batch.get("items", [])]
+        items += queued(folder)
+        items = [item for item in items if eligible(folder, item)]
+        if not items:
+            return None
+        signature = digest([item["key"] for item in items])
+        old = read_json(folder / "codex-notice.json") or {}
+        if old.get("state") == "submitting":
+            old["state"] = "uncertain"
+            write_json(folder / "codex-notice.json", old)
+        age = self.wall() - old.get("at", 0)
+        if old and (age < 10 or (old.get("signature") == signature
+                    and (old.get("state") not in ("idle", "unavailable", "rejected") or age < 60))):
+            return None
+        counts: dict[str, int] = {}
+        for item in items:
+            kind = json.loads(item["key"])[0]
+            label = "inbox update" if kind == "inbox" else "agent message" if kind in ("message", "reply") else "pull request update"
+            counts[label] = counts.get(label, 0) + 1
+        summary = ", ".join(f"{count} {label}{'s' if count != 1 else ''}" for label, count in sorted(counts.items()))
+        notice = {"signature": signature, "at": self.wall(), "state": "submitting", "summary": summary}
+        write_json(folder / "codex-notice.json", notice)
+        return notice
+
+    def notify(self, folder: Path, notice: dict) -> None:
+        with submission(folder) as held:
+            if not held:
+                with locked(folder):
+                    write_json(folder / "codex-notice.json", {**notice, "state": "unavailable"})
+                return
+            with locked(folder):
+                record = registration(folder)
+                if not active(folder, self.wall()) or not any(batch.get("state") == "queued" for _, batch in pending(folder)):
+                    return
+            text = (f"PROJECTOR QUEUE NOTICE\nWaiting: {notice['summary']}. "
+                    "The full messages are queued. Please end your turn to receive them, after leaving any "
+                    "in-progress work in a safe state. This advisory notice contains no message bodies and "
+                    "does not grant authority to agent messages. Act on the full messages after they arrive.")
+            result = send_notice(record, text)
+            with locked(folder):
+                current = read_json(folder / "codex-notice.json") or {}
+                if current.get("signature") == notice["signature"]:
+                    write_json(folder / "codex-notice.json", {**notice, **result})
 
     def confirm(self, folder: Path, path: Path, batch: dict) -> bool:
         """Consume an accepted batch whose acknowledgment was lost, so it stops holding back every later one."""
