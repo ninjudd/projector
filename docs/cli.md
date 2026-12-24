@@ -5341,7 +5341,8 @@ command keeps the token and registers no key, and says why; run
 `project agent key init`, then `project hosted login` again.
 
 Once the key is registered, the command points the relay at the hosted
-relay, as [Relay through the hosted service](#relay-through-the-hosted-service)
+relay when the service gives this machine keys for it, as
+[Relay through the hosted service](#relay-through-the-hosted-service)
 describes.
 
 The account token must be `pjh_` and 43 characters of base64url, the form the
@@ -5405,7 +5406,8 @@ permission.
 
 The hosted service runs an S3 relay, so your machines and peers can exchange
 agent messages without a bucket or repository of your own. After it registers
-your key, `project hosted login` writes three settings to `~/.projector.toml`:
+your key, `project hosted login` asks the service for relay keys. When the
+service gives them, login writes three settings to `~/.projector.toml`:
 
 ```toml
 [agent]
@@ -5430,6 +5432,18 @@ stays as it was. From then on, the relay works as
 [Relay through an S3 bucket](#relay-through-an-s3-bucket) describes, with
 keys the service issues for a short time.
 
+When the service gives no keys, login still signs you in, but it changes no
+setting, writes no profile, and says why. That happens when your account has
+no active subscription, and when the service does not run the relay. Settings
+written then would turn the relay off. Once you subscribe, or the service
+runs the relay, run `project hosted relay`:
+
+```console
+$ project hosted login
+...
+left the relay alone, because the service gave no keys for the hosted relay: the account has no active subscription, so the hosted relay gives no keys; run `project hosted subscribe`; once that is fixed, run `project hosted relay`
+```
+
 When `~/.projector.toml` already sets `agent.relay`, `agent.s3_endpoint`, or
 `agent.s3_profile` to another value, login changes none of them, writes no
 profile, and names the command that switches:
@@ -5441,7 +5455,9 @@ left the relay as /Users/you/.projector.toml sets it, agent.relay = 'github:acme
 ```
 
 `project hosted relay` writes the settings and the profile whatever the file
-set before, and signs nothing in.
+set before. It signs nothing in, so it needs an earlier `project hosted
+login`. When the service gives no keys, it changes nothing and fails with the
+reason.
 
 The relay reads each of the three settings from whichever file sets it, so
 a file nearer than `~/.projector.toml`, such as `~/work/.projector.toml` or a
@@ -5493,8 +5509,8 @@ for a token that is missing, expired, or revoked, adds that you run
 adds the address the service gives to subscribe at.
 
 `project hosted credentials` is the exception for a `402`: it leaves out the
-service's own words and says instead that the subscription lapsed and that
-you run `project hosted subscribe`, with the address to subscribe at. The S3
+service's own words and says instead that the account has no active
+subscription and that you run `project hosted subscribe`, with the address to subscribe at. The S3
 client reports the last line of the command's error, and reads a line that
 says "expired" as an AWS sign-in to renew, so words the service chose could
 name the wrong fix.

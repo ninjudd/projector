@@ -1738,7 +1738,7 @@ def run_hosted(arguments: argparse.Namespace) -> int:
         key, why = relay.command_key()
         hosted.login(url, key, why, print, settings, start)
     elif command == "relay":
-        print(hosted.use_relay(hosted.relay_settings(config), start, switch=True))
+        print(hosted.use_relay(url, hosted.relay_settings(config), start, switch=True))
     elif command == "credentials":
         sys.stdout.write(hosted.credentials(url))
     elif command == "status":
