@@ -1,0 +1,100 @@
+{
+ "version": 1,
+ "name": "Hosted relay key check",
+ "project": "",
+ "pr": {
+  "repo": "ninjudd/projector",
+  "number": 688,
+  "title": "Point the relay at the hosted relay only once the service gives keys for it",
+  "head": "09b336d5f4b4785145805276d7fb8e6833607e47",
+  "headRef": "hosted-relay-availability",
+  "base": "076778c2995d0fec3e301d374d535c6040ff61b9",
+  "baseRef": "main"
+ },
+ "overview": {
+  "summary": [
+   "Projector's agent-message relay carries messages between your machines. <code>project hosted login</code> signs you in to the hosted Projector service and, until this change, always pointed the relay at the service's hosted relay: it wrote <code>agent.relay</code>, <code>agent.s3_endpoint</code>, and <code>agent.s3_profile</code> to <code>~/.projector.toml</code>, plus an AWS profile whose <code>credential_process</code> runs <code>project hosted credentials</code> to fetch short-lived keys.",
+   "The service does not run the relay yet, and answers the key request with <code>404</code>. So signing in, which review in CI needs, pointed the relay at a store nobody serves, and messages between machines stopped.",
+   "Now login and <code>project hosted relay</code> first ask the service for keys, and write the settings and profile only once it gives them. Login still exits 0 when it gets no keys and says why; <code>project hosted relay</code> fails, because it switched nothing. The <code>402</code> message now says the account has \"no active subscription\" rather than that the subscription lapsed, since it also reaches people who never subscribed."
+  ],
+  "cards": [
+   {
+    "id": "review",
+    "title": "Review so far",
+    "html": "<ul class=\"tight\"><li>One Projector review at <code>09b336d</code> requested changes: one finding on the line wrapping in <code>docs/cli.md</code>.</li><li>A suggestion asks to fetch the keys outside the config lock, which other commands wait at most 5 seconds for.</li></ul>"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "id": "core",
+   "title": "Ask for keys before switching the relay",
+   "kicker": "The check in <code>use_relay</code> and the callers that pass it the service address",
+   "intro": [
+    "<code>use_relay</code> is the one function that writes the hosted relay's settings, for both login (<code>switch=False</code>) and <code>project hosted relay</code> (<code>switch=True</code>). It now takes the service <code>url</code> and calls <code>credentials(url)</code> after its existing checks for a relay another file already names, and before it writes anything.",
+    "When <code>credentials</code> raises <code>HostedError</code>, for any refusal, a missing token, or an unreachable service, <code>use_relay</code> leaves both files as they were. Login gets the reason back as a message; the switch raises it as an error."
+   ],
+   "checks": [
+    {
+     "kind": "context",
+     "text": "The keys the check fetches are thrown away; the written AWS profile fetches its own each time the S3 client needs them."
+    }
+   ],
+   "files": [
+    {
+     "path": "src/projector/hosted.py",
+     "note": "<code>use_relay</code> gains the <code>url</code> parameter and the key check; <code>credentials</code> rewords its <code>402</code> refusal.",
+     "checks": [
+      {
+       "kind": "context",
+       "line": 314,
+       "text": "The request runs while <code>relay.config_lock()</code> is held, and can take up to <code>TIMEOUT</code> (30 seconds). Other commands that change <code>~/.projector.toml</code> wait 5 seconds for that lock before they give up."
+      },
+      {
+       "kind": "verify",
+       "line": 313,
+       "text": "Network failures reach this <code>except</code> as <code>HostedError</code>, because <code>send</code> wraps <code>URLError</code> and <code>OSError</code>, so an unreachable service also leaves the relay alone. Traced through <code>send</code>."
+      }
+     ]
+    },
+    {
+     "path": "src/projector/cli.py",
+     "note": "<code>project hosted relay</code> passes the service address to <code>use_relay</code>."
+    }
+   ]
+  },
+  {
+   "id": "tests-docs",
+   "title": "Tests and documentation",
+   "kicker": "A fake service that refuses keys, and the docs for login and the switch",
+   "intro": [
+    "The fake service gains <code>no_relay</code>, a refusal it answers <code>/v1/credentials</code> with. The new test runs login and the switch against <code>404</code>, <code>503</code>, and <code>402</code>, checks that neither file changes, and then lets the switch succeed once keys are given.",
+    "<code>docs/cli.md</code> describes when login leaves the relay alone, shows the message it prints, and says <code>project hosted relay</code> needs an earlier login."
+   ],
+   "checks": [],
+   "files": [
+    {
+     "path": "tests/test_hosted.py",
+     "note": "Existing tests now expect the extra <code>POST /v1/credentials</code> request; the new test covers each refusal.",
+     "checks": [
+      {
+       "kind": "verify",
+       "text": "All 32 tests in <code>tests.test_hosted</code> pass at the head, run locally during the review."
+      }
+     ]
+    },
+    {
+     "path": "docs/cli.md",
+     "note": "Login and <code>project hosted relay</code> now say what happens when the service gives no keys.",
+     "checks": [
+      {
+       "kind": "flag",
+       "line": 5513,
+       "text": "This line runs to 98 characters while the section wraps under 80; <code>CLAUDE.md</code> asks edits to match the surrounding wrapping."
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
