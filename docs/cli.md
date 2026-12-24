@@ -5510,10 +5510,10 @@ adds the address the service gives to subscribe at.
 
 `project hosted credentials` is the exception for a `402`: it leaves out the
 service's own words and says instead that the account has no active
-subscription and that you run `project hosted subscribe`, with the address to subscribe at. The S3
-client reports the last line of the command's error, and reads a line that
-says "expired" as an AWS sign-in to renew, so words the service chose could
-name the wrong fix.
+subscription and that you run `project hosted subscribe`, with the address
+to subscribe at. The S3 client reports the last line of the command's error,
+and reads a line that says "expired" as an AWS sign-in to renew, so words
+the service chose could name the wrong fix.
 
 ## Put an iOS app on a device
 
