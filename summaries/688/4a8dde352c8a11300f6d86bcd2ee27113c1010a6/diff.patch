@@ -1,0 +1,321 @@
+diff --git a/docs/cli.md b/docs/cli.md
+index 53988961..1f674c89 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -5341,7 +5341,8 @@ command keeps the token and registers no key, and says why; run
+ `project agent key init`, then `project hosted login` again.
+ 
+ Once the key is registered, the command points the relay at the hosted
+-relay, as [Relay through the hosted service](#relay-through-the-hosted-service)
++relay when the service gives this machine keys for it, as
++[Relay through the hosted service](#relay-through-the-hosted-service)
+ describes.
+ 
+ The account token must be `pjh_` and 43 characters of base64url, the form the
+@@ -5405,7 +5406,8 @@ permission.
+ 
+ The hosted service runs an S3 relay, so your machines and peers can exchange
+ agent messages without a bucket or repository of your own. After it registers
+-your key, `project hosted login` writes three settings to `~/.projector.toml`:
++your key, `project hosted login` asks the service for relay keys. When the
++service gives them, login writes three settings to `~/.projector.toml`:
+ 
+ ```toml
+ [agent]
+@@ -5430,6 +5432,18 @@ stays as it was. From then on, the relay works as
+ [Relay through an S3 bucket](#relay-through-an-s3-bucket) describes, with
+ keys the service issues for a short time.
+ 
++When the service gives no keys, login still signs you in, but it changes no
++setting, writes no profile, and says why. That happens when your account has
++no active subscription, and when the service does not run the relay. Settings
++written then would turn the relay off. Once you subscribe, or the service
++runs the relay, run `project hosted relay`:
++
++```console
++$ project hosted login
++...
++left the relay alone, because the service gave no keys for the hosted relay: the account has no active subscription, so the hosted relay gives no keys; run `project hosted subscribe`; once that is fixed, run `project hosted relay`
++```
++
+ When `~/.projector.toml` already sets `agent.relay`, `agent.s3_endpoint`, or
+ `agent.s3_profile` to another value, login changes none of them, writes no
+ profile, and names the command that switches:
+@@ -5441,7 +5455,9 @@ left the relay as /Users/you/.projector.toml sets it, agent.relay = 'github:acme
+ ```
+ 
+ `project hosted relay` writes the settings and the profile whatever the file
+-set before, and signs nothing in.
++set before. It signs nothing in, so it needs an earlier `project hosted
++login`. When the service gives no keys, it changes nothing and fails with the
++reason.
+ 
+ The relay reads each of the three settings from whichever file sets it, so
+ a file nearer than `~/.projector.toml`, such as `~/work/.projector.toml` or a
+@@ -5493,11 +5509,11 @@ for a token that is missing, expired, or revoked, adds that you run
+ adds the address the service gives to subscribe at.
+ 
+ `project hosted credentials` is the exception for a `402`: it leaves out the
+-service's own words and says instead that the subscription lapsed and that
+-you run `project hosted subscribe`, with the address to subscribe at. The S3
+-client reports the last line of the command's error, and reads a line that
+-says "expired" as an AWS sign-in to renew, so words the service chose could
+-name the wrong fix.
++service's own words and says instead that the account has no active
++subscription and that you run `project hosted subscribe`, with the address
++to subscribe at. The S3 client reports the last line of the command's error,
++and reads a line that says "expired" as an AWS sign-in to renew, so words
++the service chose could name the wrong fix.
+ 
+ ## Put an iOS app on a device
+ 
+diff --git a/src/projector/cli.py b/src/projector/cli.py
+index 93b1c1f2..764b481d 100644
+--- a/src/projector/cli.py
++++ b/src/projector/cli.py
+@@ -1703,7 +1703,7 @@ def add_hosted_parser(subcommands) -> None:
+     commands = parser.add_subparsers(dest="hosted_command", required=True)
+     commands.add_parser("login", help="sign in through GitHub, keep the account token in the OS keychain, "
+                                       "register agent.key's public key, and point the relay at the hosted relay "
+-                                      "unless ~/.projector.toml names another")
++                                      "unless ~/.projector.toml names another or the service gives no keys for it")
+     commands.add_parser("relay", help="point the relay at the hosted relay in ~/.projector.toml and write its AWS "
+                                       "profile, replacing the relay that file names")
+     commands.add_parser("credentials", help="print short-lived keys for the hosted relay, as the JSON an AWS "
+@@ -1738,7 +1738,7 @@ def run_hosted(arguments: argparse.Namespace) -> int:
+         key, why = relay.command_key()
+         hosted.login(url, key, why, print, settings, start)
+     elif command == "relay":
+-        print(hosted.use_relay(hosted.relay_settings(config), start, switch=True))
++        print(hosted.use_relay(url, hosted.relay_settings(config), start, switch=True))
+     elif command == "credentials":
+         sys.stdout.write(hosted.credentials(url))
+     elif command == "status":
+diff --git a/src/projector/hosted.py b/src/projector/hosted.py
+index 305ae5b3..e7543662 100644
+--- a/src/projector/hosted.py
++++ b/src/projector/hosted.py
+@@ -9,8 +9,9 @@
+ 
+ Login then points the relay at the hosted relay: `agent.relay`, `agent.s3_endpoint`, and `agent.s3_profile` in
+ `~/.projector.toml`, and an AWS profile whose `credential_process` runs `project hosted credentials`, which trades
+-the token and this machine's ID for short-lived keys. It leaves a relay that file already names elsewhere alone,
+-and logout removes only the values that are still the hosted relay's.
++the token and this machine's ID for short-lived keys. It writes them only once the service gives those keys, since
++without keys they would turn the relay off. It leaves a relay that file already names elsewhere alone, and logout
++removes only the values that are still the hosted relay's.
+ 
+ `review_token_step` is the review action's step for its `app: projector` input. It requests the job's GitHub
+ Actions OIDC token for the service's address as the audience, and trades it for an installation token that posts
+@@ -203,7 +204,7 @@ def login(url: str, key: Any, no_key: str, say: Callable[[str], None], settings:
+           start: Path) -> dict:
+     """Sign in, keep the account token in the keychain, and register `key`, or say `no_key` when there is none.
+     Once the key is registered, point the relay at the hosted relay's `settings`, unless the configuration
+-    `start` loads already names another relay. Answers what was done."""
++    `start` loads already names another relay or the service gives no keys for it. Answers what was done."""
+     missing = keychain.usable()
+     if missing:
+         raise HostedError(f"the account token goes in the OS keychain, which cannot be used here: {missing}")
+@@ -226,7 +227,7 @@ def login(url: str, key: Any, no_key: str, say: Callable[[str], None], settings:
+     say(f"signed in to {url} as {signed.get('login')}, the {store} holds the account token, and key "
+         f"{done['key_id']} is registered to the account")
+     try:
+-        say(use_relay(settings, start, switch=False))
++        say(use_relay(url, settings, start, switch=False))
+     except (ProjectorError, OSError) as error:
+         raise HostedError(f"signed in and registered key {done['key_id']}, but could not point the relay at the "
+                           f"hosted relay: {error}") from None
+@@ -286,30 +287,52 @@ def nearer(start: Path, settings: dict[str, str]) -> dict[str, tuple[Any, str]]:
+     return found
+ 
+ 
+-def use_relay(settings: dict[str, str], start: Path, *, switch: bool) -> str:
+-    """Write the hosted relay's AWS profile, then its `settings` to `~/.projector.toml`. A relay that a nearer
+-    file names for `start` is left alone, since the settings would only move it. Without `switch`, a relay that
+-    `~/.projector.toml` names is left alone too, so a relay never moves unless you ask, and the answer names the
+-    command that switches."""
++def other_relay(settings: dict[str, str], start: Path, *, switch: bool) -> str:
++    """What says that another relay stays as it is, or "" when `settings` may be written. A relay that a nearer file
++    names for `start` stays, since the settings would only move it, and with `switch` that is an error. Without
++    `switch`, a relay that `~/.projector.toml` names stays too, so a relay never moves unless you ask."""
+     path = user_config_path()
++    closer = nearer(start, settings)
++    if closer:
++        named = ", ".join(f"{source} sets {key} = {value!r}" for key, (value, source) in closer.items())
++        said = (f"left the relay alone: {named}, which applies here ahead of {path}; to relay through the "
++                "hosted service here, remove it from that file, then run `project hosted relay`")
++        if switch:
++            raise HostedError(said)
++        return said
++    taken = {key: value for key in settings
++             if (value := user_value(key)) is not None and not holds(key, value, settings[key])}
++    if taken and not switch:
++        named = ", ".join(f"{key} = {value!r}" for key, value in taken.items())
++        return f"left the relay as {path} sets it, {named}; run `project hosted relay` to switch to the hosted relay"
++    return ""
++
++
++def use_relay(url: str, settings: dict[str, str], start: Path, *, switch: bool) -> str:
++    """Write the hosted relay's AWS profile, then its `settings` to `~/.projector.toml`, unless `other_relay` says
++    that another relay stays. Nothing is written until the service at `url` gives this machine keys: a service that
++    does not run the relay, or an account that has not paid, would leave the settings pointing at a relay that
++    refuses every record. With `switch`, whatever stops the switch is an error."""
++    kept = other_relay(settings, start, switch=switch)
++    if kept:
++        return kept
++    # The service can take longer to answer than another command waits for the lock, so the request runs outside it,
++    # and the files are checked again under it.
++    try:
++        credentials(url)
++    except HostedError as error:
++        said = (f"left the relay alone, because the service gave no keys for the hosted relay: {error}; once that "
++                "is fixed, run `project hosted relay`")
++        if switch:
++            raise HostedError(said) from None
++        return said
+     with relay.config_lock():
+-        closer = nearer(start, settings)
+-        if closer:
+-            named = ", ".join(f"{source} sets {key} = {value!r}" for key, (value, source) in closer.items())
+-            said = (f"left the relay alone: {named}, which applies here ahead of {path}; to relay through the "
+-                    "hosted service here, remove it from that file, then run `project hosted relay`")
+-            if switch:
+-                raise HostedError(said)
+-            return said
+-        taken = {key: value for key in settings
+-                 if (value := user_value(key)) is not None and not holds(key, value, settings[key])}
+-        if taken and not switch:
+-            named = ", ".join(f"{key} = {value!r}" for key, value in taken.items())
+-            return (f"left the relay as {path} sets it, {named}; run `project hosted relay` to switch to the hosted "
+-                    "relay")
++        kept = other_relay(settings, start, switch=switch)
++        if kept:
++            return kept
+         write_profile(s3.aws_files(dict(os.environ))[1], credentials_command())
+         for key, value in settings.items():
+-            write_value(path, key, value)
++            write_value(user_config_path(), key, value)
+     return (f"the relay now goes through the hosted relay, {RELAY} on {settings['agent.s3_endpoint']}, with keys "
+             f"from AWS profile {PROFILE}, whose credential_process runs `project hosted credentials`")
+ 
+@@ -397,8 +420,8 @@ def credentials(url: str) -> str:
+         # The S3 client reads a last line that says "expired" as an AWS sign-in to renew, so the service's own
+         # words, which could say it, stay out of this one.
+         page = parsed(raw).get("subscribe")
+-        raise HostedError("the subscription lapsed, so the hosted relay gives no keys; run `project hosted "
+-                          "subscribe`" + (f", or subscribe at {page}" if page else ""))
++        raise HostedError("the account has no active subscription, so the hosted relay gives no keys; run "
++                          "`project hosted subscribe`" + (f", or subscribe at {page}" if page else ""))
+     if status != 200:
+         raise HostedError(refusal(status, parsed(raw)))
+     try:
+diff --git a/tests/test_hosted.py b/tests/test_hosted.py
+index 5d5eeac4..c882e3b6 100644
+--- a/tests/test_hosted.py
++++ b/tests/test_hosted.py
+@@ -67,6 +67,8 @@ def __init__(self) -> None:
+         self.sender: Optional[bytes] = None
+         self.paid = True
+         self.subscribed = True
++        # What `/v1/credentials` refuses with, as a service that does not run the relay does.
++        self.no_relay: Optional[tuple[int, dict]] = None
+         self.claims: dict[str, tuple[int, dict]] = {
+             "acme": (200, {"owner": "acme", "installation_id": 1}),
+             "acme-pending": (403, {"error": "the app cannot read acme-pending's members yet: an owner of "
+@@ -156,6 +158,8 @@ def route(self, method: str, path: str, query: dict, body: dict, bearer: str) ->
+         if path == "/v1/account":
+             return 200, self.account
+         if path == "/v1/credentials":
++            if self.no_relay:
++                return self.no_relay
+             if not self.subscribed:
+                 return 402, {"error": "the account has no active subscription", "subscribe": SUBSCRIBE}
+             return 200, KEYS
+@@ -228,9 +232,10 @@ def test_login_keeps_the_token_in_the_keychain_and_registers_the_key_by_opening_
+                          "the token is kept under the hosted service name and the address that issued it")
+         self.assertEqual([self.key.id], self.service.registered)
+         self.assertEqual(["POST /v1/login", "POST /v1/login/poll", "POST /v1/login/poll", "POST /v1/keys",
+-                          "POST /v1/keys"], self.requests(), "the client polls past a pending answer")
++                          "POST /v1/keys", "POST /v1/credentials"], self.requests(),
++                         "the client polls past a pending answer")
+         self.assertIn(f"key {self.key.id} is registered", out)
+-        answered = base64.b64decode(self.service.seen[-1]["body"]["challenge"])
++        answered = base64.b64decode(self.service.seen[-2]["body"]["challenge"])
+         self.assertEqual(hosted.CHALLENGE_BYTES, len(answered),
+                          "only the random part goes back, never the label it was sealed with")
+ 
+@@ -425,6 +430,7 @@ def test_login_leaves_another_relay_alone_and_names_the_command_that_switches(se
+         self.assertFalse(self.aws.exists(), "no profile is written for a relay that is not used")
+         self.assertIn("agent.relay = 'github:acme/agents'; run `project hosted relay` to switch", out)
+ 
++        self.signed_in()
+         code, out, err = self.invoke("hosted", "relay")
+ 
+         self.assertEqual(0, code, err)
+@@ -453,6 +459,57 @@ def test_login_leaves_alone_an_s3_relay_a_nearer_file_names_and_its_aws_endpoint
+         self.assertIn("remove it from that file, then run `project hosted relay`", err)
+         self.assertEqual(before, self.toml.read_text())
+ 
++    def test_the_relay_stays_as_it_is_until_the_service_gives_it_keys(self) -> None:
++        # The settings alone would turn the relay off: a store nobody serves, or one that refuses the account.
++        before = self.toml.read_text()
++        refusals = {"a service without the relay": (404, {}),
++                    "a relay with no variables yet": (503, {"error": "R2_BUCKET is not set"}),
++                    "an account that has not paid": (402, {"error": "no subscription", "subscribe": SUBSCRIBE})}
++        for name, refused in refusals.items():
++            with self.subTest(name):
++                self.service.no_relay = refused
++
++                code, out, err = self.invoke("hosted", "login")
++
++                self.assertEqual(0, code, err)
++                self.assertIn(f"key {self.key.id} is registered", out)
++                self.assertIn("left the relay alone", out)
++                self.assertIn("run `project hosted relay`", out)
++                self.assertEqual(before, self.toml.read_text())
++                self.assertFalse(self.aws.exists())
++
++                code, _, err = self.invoke("hosted", "relay")
++
++                self.assertNotEqual(0, code, "the switch fails when it switches nothing")
++                self.assertIn("left the relay alone", err)
++                self.assertEqual(before, self.toml.read_text())
++                self.assertFalse(self.aws.exists())
++        self.assertIn(SUBSCRIBE, err, "an account that has not paid is told where to")
++
++        self.service.no_relay = None
++        code, _, err = self.invoke("hosted", "relay")
++
++        self.assertEqual(0, code, err)
++        self.assertEqual(hosted.RELAY, self.user_layer()["agent"]["relay"])
++
++    def test_a_relay_you_name_while_the_service_answers_stays(self) -> None:
++        # The answer can take longer than another command waits for the configuration's lock, and what that command
++        # writes meanwhile is a relay you chose.
++        asked = hosted.credentials
++
++        def answer(url: str) -> str:
++            with relay.config_lock():
++                config.write_value(self.toml, "agent.relay", "github:acme/agents")
++            return asked(url)
++
++        with mock.patch.object(hosted, "credentials", side_effect=answer):
++            code, out, err = self.invoke("hosted", "login")
++
++        self.assertEqual(0, code, err)
++        self.assertEqual({"relay": "github:acme/agents"}, self.user_layer()["agent"])
++        self.assertFalse(self.aws.exists())
++        self.assertIn("run `project hosted relay` to switch", out)
++
+     def test_login_without_agent_key_leaves_the_relay_alone(self) -> None:
+         with mock.patch.object(relay, "command_key", return_value=(None, relay.NO_KEY)):
+             code, _, err = self.invoke("hosted", "login")
+@@ -544,7 +601,7 @@ def test_credentials_refused_say_what_fixes_them_and_fail(self) -> None:
+ 
+         self.assertNotEqual(0, code)
+         self.assertEqual("", out)
+-        self.assertIn("the subscription lapsed", err)
++        self.assertIn("no active subscription", err)
+         self.assertIn("run `project hosted subscribe`", err)
+         self.assertIn(SUBSCRIBE, err)
+         self.assertNotIn(TOKEN, err)
