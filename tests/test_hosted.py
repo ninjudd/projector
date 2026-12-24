@@ -492,6 +492,24 @@ class HostedCommandTests(RepositoryTestCase):
         self.assertEqual(0, code, err)
         self.assertEqual(hosted.RELAY, self.user_layer()["agent"]["relay"])
 
+    def test_a_relay_you_name_while_the_service_answers_stays(self) -> None:
+        # The answer can take longer than another command waits for the configuration's lock, and what that command
+        # writes meanwhile is a relay you chose.
+        asked = hosted.credentials
+
+        def answer(url: str) -> str:
+            with relay.config_lock():
+                config.write_value(self.toml, "agent.relay", "github:acme/agents")
+            return asked(url)
+
+        with mock.patch.object(hosted, "credentials", side_effect=answer):
+            code, out, err = self.invoke("hosted", "login")
+
+        self.assertEqual(0, code, err)
+        self.assertEqual({"relay": "github:acme/agents"}, self.user_layer()["agent"])
+        self.assertFalse(self.aws.exists())
+        self.assertIn("run `project hosted relay` to switch", out)
+
     def test_login_without_agent_key_leaves_the_relay_alone(self) -> None:
         with mock.patch.object(relay, "command_key", return_value=(None, relay.NO_KEY)):
             code, _, err = self.invoke("hosted", "login")
