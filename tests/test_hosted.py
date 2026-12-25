@@ -67,6 +67,8 @@ class FakeService:
         self.sender: Optional[bytes] = None
         self.paid = True
         self.subscribed = True
+        # What `/v1/credentials` refuses with, as a service that does not run the relay does.
+        self.no_relay: Optional[tuple[int, dict]] = None
         self.claims: dict[str, tuple[int, dict]] = {
             "acme": (200, {"owner": "acme", "installation_id": 1}),
             "acme-pending": (403, {"error": "the app cannot read acme-pending's members yet: an owner of "
@@ -156,6 +158,8 @@ class FakeService:
         if path == "/v1/account":
             return 200, self.account
         if path == "/v1/credentials":
+            if self.no_relay:
+                return self.no_relay
             if not self.subscribed:
                 return 402, {"error": "the account has no active subscription", "subscribe": SUBSCRIBE}
             return 200, KEYS
@@ -228,9 +232,10 @@ class HostedCommandTests(RepositoryTestCase):
                          "the token is kept under the hosted service name and the address that issued it")
         self.assertEqual([self.key.id], self.service.registered)
         self.assertEqual(["POST /v1/login", "POST /v1/login/poll", "POST /v1/login/poll", "POST /v1/keys",
-                          "POST /v1/keys"], self.requests(), "the client polls past a pending answer")
+                          "POST /v1/keys", "POST /v1/credentials"], self.requests(),
+                         "the client polls past a pending answer")
         self.assertIn(f"key {self.key.id} is registered", out)
-        answered = base64.b64decode(self.service.seen[-1]["body"]["challenge"])
+        answered = base64.b64decode(self.service.seen[-2]["body"]["challenge"])
         self.assertEqual(hosted.CHALLENGE_BYTES, len(answered),
                          "only the random part goes back, never the label it was sealed with")
 
@@ -425,6 +430,7 @@ class HostedCommandTests(RepositoryTestCase):
         self.assertFalse(self.aws.exists(), "no profile is written for a relay that is not used")
         self.assertIn("agent.relay = 'github:acme/agents'; run `project hosted relay` to switch", out)
 
+        self.signed_in()
         code, out, err = self.invoke("hosted", "relay")
 
         self.assertEqual(0, code, err)
@@ -452,6 +458,57 @@ class HostedCommandTests(RepositoryTestCase):
         self.assertNotEqual(0, code, "the switch refuses rather than move the nearer file's relay")
         self.assertIn("remove it from that file, then run `project hosted relay`", err)
         self.assertEqual(before, self.toml.read_text())
+
+    def test_the_relay_stays_as_it_is_until_the_service_gives_it_keys(self) -> None:
+        # The settings alone would turn the relay off: a store nobody serves, or one that refuses the account.
+        before = self.toml.read_text()
+        refusals = {"a service without the relay": (404, {}),
+                    "a relay with no variables yet": (503, {"error": "R2_BUCKET is not set"}),
+                    "an account that has not paid": (402, {"error": "no subscription", "subscribe": SUBSCRIBE})}
+        for name, refused in refusals.items():
+            with self.subTest(name):
+                self.service.no_relay = refused
+
+                code, out, err = self.invoke("hosted", "login")
+
+                self.assertEqual(0, code, err)
+                self.assertIn(f"key {self.key.id} is registered", out)
+                self.assertIn("left the relay alone", out)
+                self.assertIn("run `project hosted relay`", out)
+                self.assertEqual(before, self.toml.read_text())
+                self.assertFalse(self.aws.exists())
+
+                code, _, err = self.invoke("hosted", "relay")
+
+                self.assertNotEqual(0, code, "the switch fails when it switches nothing")
+                self.assertIn("left the relay alone", err)
+                self.assertEqual(before, self.toml.read_text())
+                self.assertFalse(self.aws.exists())
+        self.assertIn(SUBSCRIBE, err, "an account that has not paid is told where to")
+
+        self.service.no_relay = None
+        code, _, err = self.invoke("hosted", "relay")
+
+        self.assertEqual(0, code, err)
+        self.assertEqual(hosted.RELAY, self.user_layer()["agent"]["relay"])
+
+    def test_a_relay_you_name_while_the_service_answers_stays(self) -> None:
+        # The answer can take longer than another command waits for the configuration's lock, and what that command
+        # writes meanwhile is a relay you chose.
+        asked = hosted.credentials
+
+        def answer(url: str) -> str:
+            with relay.config_lock():
+                config.write_value(self.toml, "agent.relay", "github:acme/agents")
+            return asked(url)
+
+        with mock.patch.object(hosted, "credentials", side_effect=answer):
+            code, out, err = self.invoke("hosted", "login")
+
+        self.assertEqual(0, code, err)
+        self.assertEqual({"relay": "github:acme/agents"}, self.user_layer()["agent"])
+        self.assertFalse(self.aws.exists())
+        self.assertIn("run `project hosted relay` to switch", out)
 
     def test_login_without_agent_key_leaves_the_relay_alone(self) -> None:
         with mock.patch.object(relay, "command_key", return_value=(None, relay.NO_KEY)):
@@ -544,7 +601,7 @@ class HostedCommandTests(RepositoryTestCase):
 
         self.assertNotEqual(0, code)
         self.assertEqual("", out)
-        self.assertIn("the subscription lapsed", err)
+        self.assertIn("no active subscription", err)
         self.assertIn("run `project hosted subscribe`", err)
         self.assertIn(SUBSCRIBE, err)
         self.assertNotIn(TOKEN, err)

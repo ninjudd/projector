@@ -9,8 +9,9 @@ with that token.
 
 Login then points the relay at the hosted relay: `agent.relay`, `agent.s3_endpoint`, and `agent.s3_profile` in
 `~/.projector.toml`, and an AWS profile whose `credential_process` runs `project hosted credentials`, which trades
-the token and this machine's ID for short-lived keys. It leaves a relay that file already names elsewhere alone,
-and logout removes only the values that are still the hosted relay's.
+the token and this machine's ID for short-lived keys. It writes them only once the service gives those keys, since
+without keys they would turn the relay off. It leaves a relay that file already names elsewhere alone, and logout
+removes only the values that are still the hosted relay's.
 
 `review_token_step` is the review action's step for its `app: projector` input. It requests the job's GitHub
 Actions OIDC token for the service's address as the audience, and trades it for an installation token that posts
@@ -203,7 +204,7 @@ def login(url: str, key: Any, no_key: str, say: Callable[[str], None], settings:
           start: Path) -> dict:
     """Sign in, keep the account token in the keychain, and register `key`, or say `no_key` when there is none.
     Once the key is registered, point the relay at the hosted relay's `settings`, unless the configuration
-    `start` loads already names another relay. Answers what was done."""
+    `start` loads already names another relay or the service gives no keys for it. Answers what was done."""
     missing = keychain.usable()
     if missing:
         raise HostedError(f"the account token goes in the OS keychain, which cannot be used here: {missing}")
@@ -226,7 +227,7 @@ def login(url: str, key: Any, no_key: str, say: Callable[[str], None], settings:
     say(f"signed in to {url} as {signed.get('login')}, the {store} holds the account token, and key "
         f"{done['key_id']} is registered to the account")
     try:
-        say(use_relay(settings, start, switch=False))
+        say(use_relay(url, settings, start, switch=False))
     except (ProjectorError, OSError) as error:
         raise HostedError(f"signed in and registered key {done['key_id']}, but could not point the relay at the "
                           f"hosted relay: {error}") from None
@@ -286,30 +287,52 @@ def nearer(start: Path, settings: dict[str, str]) -> dict[str, tuple[Any, str]]:
     return found
 
 
-def use_relay(settings: dict[str, str], start: Path, *, switch: bool) -> str:
-    """Write the hosted relay's AWS profile, then its `settings` to `~/.projector.toml`. A relay that a nearer
-    file names for `start` is left alone, since the settings would only move it. Without `switch`, a relay that
-    `~/.projector.toml` names is left alone too, so a relay never moves unless you ask, and the answer names the
-    command that switches."""
+def other_relay(settings: dict[str, str], start: Path, *, switch: bool) -> str:
+    """What says that another relay stays as it is, or "" when `settings` may be written. A relay that a nearer file
+    names for `start` stays, since the settings would only move it, and with `switch` that is an error. Without
+    `switch`, a relay that `~/.projector.toml` names stays too, so a relay never moves unless you ask."""
     path = user_config_path()
+    closer = nearer(start, settings)
+    if closer:
+        named = ", ".join(f"{source} sets {key} = {value!r}" for key, (value, source) in closer.items())
+        said = (f"left the relay alone: {named}, which applies here ahead of {path}; to relay through the "
+                "hosted service here, remove it from that file, then run `project hosted relay`")
+        if switch:
+            raise HostedError(said)
+        return said
+    taken = {key: value for key in settings
+             if (value := user_value(key)) is not None and not holds(key, value, settings[key])}
+    if taken and not switch:
+        named = ", ".join(f"{key} = {value!r}" for key, value in taken.items())
+        return f"left the relay as {path} sets it, {named}; run `project hosted relay` to switch to the hosted relay"
+    return ""
+
+
+def use_relay(url: str, settings: dict[str, str], start: Path, *, switch: bool) -> str:
+    """Write the hosted relay's AWS profile, then its `settings` to `~/.projector.toml`, unless `other_relay` says
+    that another relay stays. Nothing is written until the service at `url` gives this machine keys: a service that
+    does not run the relay, or an account that has not paid, would leave the settings pointing at a relay that
+    refuses every record. With `switch`, whatever stops the switch is an error."""
+    kept = other_relay(settings, start, switch=switch)
+    if kept:
+        return kept
+    # The service can take longer to answer than another command waits for the lock, so the request runs outside it,
+    # and the files are checked again under it.
+    try:
+        credentials(url)
+    except HostedError as error:
+        said = (f"left the relay alone, because the service gave no keys for the hosted relay: {error}; once that "
+                "is fixed, run `project hosted relay`")
+        if switch:
+            raise HostedError(said) from None
+        return said
     with relay.config_lock():
-        closer = nearer(start, settings)
-        if closer:
-            named = ", ".join(f"{source} sets {key} = {value!r}" for key, (value, source) in closer.items())
-            said = (f"left the relay alone: {named}, which applies here ahead of {path}; to relay through the "
-                    "hosted service here, remove it from that file, then run `project hosted relay`")
-            if switch:
-                raise HostedError(said)
-            return said
-        taken = {key: value for key in settings
-                 if (value := user_value(key)) is not None and not holds(key, value, settings[key])}
-        if taken and not switch:
-            named = ", ".join(f"{key} = {value!r}" for key, value in taken.items())
-            return (f"left the relay as {path} sets it, {named}; run `project hosted relay` to switch to the hosted "
-                    "relay")
+        kept = other_relay(settings, start, switch=switch)
+        if kept:
+            return kept
         write_profile(s3.aws_files(dict(os.environ))[1], credentials_command())
         for key, value in settings.items():
-            write_value(path, key, value)
+            write_value(user_config_path(), key, value)
     return (f"the relay now goes through the hosted relay, {RELAY} on {settings['agent.s3_endpoint']}, with keys "
             f"from AWS profile {PROFILE}, whose credential_process runs `project hosted credentials`")
 
@@ -397,8 +420,8 @@ def credentials(url: str) -> str:
         # The S3 client reads a last line that says "expired" as an AWS sign-in to renew, so the service's own
         # words, which could say it, stay out of this one.
         page = parsed(raw).get("subscribe")
-        raise HostedError("the subscription lapsed, so the hosted relay gives no keys; run `project hosted "
-                          "subscribe`" + (f", or subscribe at {page}" if page else ""))
+        raise HostedError("the account has no active subscription, so the hosted relay gives no keys; run "
+                          "`project hosted subscribe`" + (f", or subscribe at {page}" if page else ""))
     if status != 200:
         raise HostedError(refusal(status, parsed(raw)))
     try:

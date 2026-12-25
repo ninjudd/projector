@@ -1703,7 +1703,7 @@ def add_hosted_parser(subcommands) -> None:
     commands = parser.add_subparsers(dest="hosted_command", required=True)
     commands.add_parser("login", help="sign in through GitHub, keep the account token in the OS keychain, "
                                       "register agent.key's public key, and point the relay at the hosted relay "
-                                      "unless ~/.projector.toml names another")
+                                      "unless ~/.projector.toml names another or the service gives no keys for it")
     commands.add_parser("relay", help="point the relay at the hosted relay in ~/.projector.toml and write its AWS "
                                       "profile, replacing the relay that file names")
     commands.add_parser("credentials", help="print short-lived keys for the hosted relay, as the JSON an AWS "
@@ -1738,7 +1738,7 @@ def run_hosted(arguments: argparse.Namespace) -> int:
         key, why = relay.command_key()
         hosted.login(url, key, why, print, settings, start)
     elif command == "relay":
-        print(hosted.use_relay(hosted.relay_settings(config), start, switch=True))
+        print(hosted.use_relay(url, hosted.relay_settings(config), start, switch=True))
     elif command == "credentials":
         sys.stdout.write(hosted.credentials(url))
     elif command == "status":
