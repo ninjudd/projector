@@ -2215,6 +2215,8 @@ def run_watch(arguments: argparse.Namespace) -> int:
                 unloaded = ", unloaded by Codex until the next batch" if found["unloaded_at"] else ""
                 print(f"delivery {session}: {found['state']}{unloaded}, expires {when}, "
                       f"batch {found['batch_id'] or 'none'} {found['last_error']}")
+                if notice := found.get("notice"):
+                    print(f"  queue notice: {notice['state']}")
         return 0
     session = watch.session_id(arguments.session, required=command != "list")
     if command == "list":

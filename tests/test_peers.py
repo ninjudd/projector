@@ -401,7 +401,8 @@ class WakeTests(PeersCase):
 
     def codex_calls(self) -> list[list[str]]:
         path = self.bin / "calls.jsonl"
-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return [call for call in calls if call[:1] == ["queue"]]
 
     def dispatch(self) -> None:
         self.one.daemon.tick()
